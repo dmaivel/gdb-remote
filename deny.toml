@@ -1,0 +1,23 @@
+# `cargo deny check` (CI): known vulnerabilities, licences, where crates
+# come from. The fuzz workspace (fuzz/) is not part of the crate.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# Licences the crate's MIT OR Apache-2.0 builds may contain.
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,36 @@
+[package]
+name = "gdb-remote"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The GDB Remote Serial Protocol without I/O: framing and the packets of GDB and LLDB, parsed and written, for clients and servers."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dmaivel/gdb-remote"
+readme = "README.md"
+keywords = ["gdb", "rsp", "gdbserver", "debugger", "protocol"]
+categories = ["development-tools::debugging", "parser-implementations", "no-std"]
+exclude = ["/.github", "/fuzz"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Clones must be deliberate.
+clone_on_ref_ptr = "warn"
+implicit_clone = "warn"
+redundant_clone = "warn"
+# Every enum match names its variants, so adding a variant is a compile error.
+wildcard_enum_match_arm = "warn"
+match_wildcard_for_single_variants = "warn"
+# No silent panics on what a peer sends.
+unwrap_used = "warn"
+indexing_slicing = "warn"
+# Taste.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"

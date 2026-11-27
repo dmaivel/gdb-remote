@@ -1,0 +1,101 @@
+//! Every packet parser on arbitrary bodies, as a peer may send them: what
+//! reads is written back and reads as itself. And a server's `qXfer`
+//! window over the rest of a body, at the offset and length its first two
+//! bytes give: the object's bytes from there, as many as fit escaped.
+
+#![no_main]
+
+use gdb_remote::Request;
+use gdb_remote::features;
+use gdb_remote::lldb::{KeyValues, MemoryRegion};
+use gdb_remote::reply::{
+    BinaryUpload, FileReply, FileStat, Offsets, ResumeActions, Status, ThreadList, XferChunk,
+    parse_binary_memory, parse_current_thread, write_binary_memory, write_current_thread,
+};
+use gdb_remote::stop::StopReply;
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|body: &[u8]| {
+    let mut out = Vec::new();
+    if let Ok(request) = Request::parse(body) {
+        request.write(&mut out);
+        assert_eq!(Request::parse(&out), Ok(request));
+    }
+    out.clear();
+    if let Ok(reply) = StopReply::parse(body) {
+        reply.write(&mut out);
+        assert_eq!(StopReply::parse(&out), Ok(reply));
+    }
+    out.clear();
+    if let Some(status) = Status::parse(body) {
+        status.write(&mut out);
+        assert_eq!(Status::parse(&out), Some(status));
+    }
+    out.clear();
+    if let Ok(list) = features::parse_list(body) {
+        features::write_list(&mut out, &list);
+        assert_eq!(features::parse_list(&out), Ok(list));
+    }
+    out.clear();
+    if let Ok(chunk) = XferChunk::parse(body) {
+        chunk.write(&mut out);
+        assert_eq!(XferChunk::parse(&out), Ok(chunk));
+    }
+    out.clear();
+    if let Ok(list) = ThreadList::parse(body) {
+        list.write(&mut out);
+        assert_eq!(ThreadList::parse(&out), Ok(list));
+    }
+    out.clear();
+    if let Ok(thread) = parse_current_thread(body) {
+        write_current_thread(&mut out, &thread);
+        assert_eq!(parse_current_thread(&out), Ok(thread));
+    }
+    out.clear();
+    if let Ok(offsets) = Offsets::parse(body) {
+        offsets.write(&mut out);
+        assert_eq!(Offsets::parse(&out), Ok(offsets));
+    }
+    out.clear();
+    if let Ok(actions) = ResumeActions::parse(body) {
+        actions.write(&mut out);
+        assert_eq!(ResumeActions::parse(&out), Ok(actions));
+    }
+    out.clear();
+    if let Ok(reply) = FileReply::parse(body) {
+        reply.write(&mut out);
+        assert_eq!(FileReply::parse(&out), Ok(reply));
+    }
+    for dialect in [BinaryUpload::Gdb, BinaryUpload::Lldb] {
+        out.clear();
+        if let Ok(data) = parse_binary_memory(body, dialect) {
+            write_binary_memory(&mut out, &data, dialect);
+            assert_eq!(parse_binary_memory(&out, dialect), Ok(data));
+        }
+    }
+    out.clear();
+    if let Ok(pairs) = KeyValues::parse(body) {
+        pairs.write(&mut out);
+        assert_eq!(KeyValues::parse(&out), Ok(pairs));
+    }
+    out.clear();
+    if let Ok(region) = MemoryRegion::parse(body) {
+        region.write(&mut out);
+        assert_eq!(MemoryRegion::parse(&out), Ok(region));
+    }
+    out.clear();
+    if let Ok(stat) = FileStat::parse(body) {
+        stat.write(&mut out);
+        assert_eq!(out, body);
+    }
+    if let [offset, length, object @ ..] = body {
+        let chunk = XferChunk::window(object, u64::from(*offset), u64::from(*length));
+        let from = object.get(usize::from(*offset)..).unwrap_or_default();
+        assert!(from.starts_with(&chunk.data));
+        assert_eq!(chunk.more, chunk.data.len() < from.len());
+        assert_eq!(chunk.data.is_empty(), *length == 0 || from.is_empty());
+        out.clear();
+        chunk.write(&mut out);
+        assert!(out.len() <= usize::from(*length).max(2) + 1);
+    }
+});
