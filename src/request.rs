@@ -723,9 +723,9 @@ impl<'a> Request<'a> {
 
     /// The request's name as GDB's manual writes it, for messages: `m`,
     /// `Hc`, `Z1`, `vCont?`, `QPassSignals`, `vFile:open`, `qXfer`... A
-    /// request the crate does not know is named by its body up to the
-    /// first `:`, `;` or `,`, as much of that as is UTF-8.
-    pub fn name(&self) -> &'a str {
+    /// request the crate does not know is `unknown`; its name as sent is
+    /// [`Request::unknown_name`].
+    pub fn name(&self) -> &'static str {
         match self {
             Self::Supported(_) => "qSupported",
             Self::StartNoAckMode => "QStartNoAckMode",
@@ -780,8 +780,18 @@ impl<'a> Request<'a> {
             Self::ThreadStopInfo(_) => "qThreadStopInfo",
             Self::WatchpointSupportInfo => "qWatchpointSupportInfo",
             Self::File(file) => file.name(),
-            Self::Unknown(body) => unknown_name(body),
+            Self::Unknown(_) => "unknown",
         }
+    }
+
+    /// The name of a request the crate does not know, as sent: its body
+    /// up to the first `:`, `;` or `,`, as much of that as is UTF-8.
+    /// `None` for a request the crate knows ([`Request::name`]).
+    pub fn unknown_name(&self) -> Option<&'a str> {
+        let Self::Unknown(body) = self else {
+            return None;
+        };
+        Some(name_in_body(body))
     }
 }
 
@@ -803,7 +813,7 @@ fn breakpoint_name(insert: bool, ty: BreakpointType) -> &'static str {
 
 /// The name of a request the crate does not know: `body` up to the first
 /// `:`, `;` or `,`, as much of that as is UTF-8.
-fn unknown_name(body: &[u8]) -> &str {
+fn name_in_body(body: &[u8]) -> &str {
     let end = body
         .iter()
         .position(|byte| matches!(byte, b':' | b';' | b','))
@@ -1550,12 +1560,20 @@ mod tests {
             (b"bs", "bs"),
             (b"vFile:pread:5,1000,0", "vFile:pread"),
             (b"qXfer:features:read:target.xml:0,ffb", "qXfer"),
-            (b"vRun;2f62696e2f7368", "vRun"),
+        ] {
+            let request = Request::parse(body).unwrap();
+            assert_eq!(request.name(), name, "{body:?}");
+            assert_eq!(request.unknown_name(), None, "{body:?}");
+        }
+        for (body, name) in [
+            (&b"vRun;2f62696e2f7368"[..], "vRun"),
             (b"QNonStop:1", "QNonStop"),
             (b"qTStatus", "qTStatus"),
             (b"q\xffx:1", "q"),
         ] {
-            assert_eq!(Request::parse(body).unwrap().name(), name, "{body:?}");
+            let request = Request::parse(body).unwrap();
+            assert_eq!(request.name(), "unknown", "{body:?}");
+            assert_eq!(request.unknown_name(), Some(name), "{body:?}");
         }
     }
 
