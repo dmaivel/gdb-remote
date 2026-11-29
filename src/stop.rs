@@ -325,6 +325,29 @@ impl Reason<'_> {
         }
     }
 
+    /// Whether a breakpoint stop was at a hardware breakpoint: `Some(false)`
+    /// for `swbreak`, `Some(true)` for `hwbreak`, `None` for a reason that
+    /// is not a breakpoint.
+    pub fn breakpoint_in_hardware(&self) -> Option<bool> {
+        match self {
+            Self::SoftwareBreak => Some(false),
+            Self::HardwareBreak => Some(true),
+            Self::Watch(_)
+            | Self::ReadWatch(_)
+            | Self::AccessWatch(_)
+            | Self::Library
+            | Self::ReplayLog(_)
+            | Self::Exec(_)
+            | Self::Fork(_)
+            | Self::VFork(_)
+            | Self::VForkDone
+            | Self::Clone(_)
+            | Self::Create
+            | Self::SyscallEntry(_)
+            | Self::SyscallReturn(_) => None,
+        }
+    }
+
     /// Appends `name:value`.
     fn write(&self, out: &mut Vec<u8>) {
         let name: &[u8] = match self {
@@ -508,9 +531,17 @@ mod tests {
             b"T05rwatch:1000;",
             b"T05awatch:1000;",
         ] {
-            assert_eq!(reason(body).and_then(|r| r.watch_address()), Some(0x1000));
+            let watch = reason(body).unwrap();
+            assert_eq!(watch.watch_address(), Some(0x1000));
+            assert_eq!(watch.breakpoint_in_hardware(), None);
         }
-        assert_eq!(reason(b"T05swbreak:;").unwrap().watch_address(), None);
+        let software = reason(b"T05swbreak:;").unwrap();
+        assert_eq!(software.watch_address(), None);
+        assert_eq!(software.breakpoint_in_hardware(), Some(false));
+        assert_eq!(
+            reason(b"T05hwbreak:;").unwrap().breakpoint_in_hardware(),
+            Some(true)
+        );
         assert_eq!(
             reason(b"T05syscall_entry:1000;").unwrap().watch_address(),
             None

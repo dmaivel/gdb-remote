@@ -41,6 +41,15 @@ impl Id {
             Self::Is(number) => hex::write_number(out, number.get()),
         }
     }
+
+    /// The number it is, if it names one process or thread; `None` for
+    /// all (`-1`) and any (`0`).
+    pub fn number(self) -> Option<u64> {
+        match self {
+            Self::Is(number) => Some(number.get()),
+            Self::All | Self::Any => None,
+        }
+    }
 }
 
 /// A thread: in a process (`p<pid>.<tid>`), or on its own.
@@ -141,5 +150,12 @@ mod tests {
         assert!(ThreadId::parse(b"p").is_err());
         assert!(ThreadId::parse(b"-2").is_err());
         assert!(ThreadId::parse(b"p1.").is_err());
+    }
+
+    #[test]
+    fn only_a_positive_id_has_a_number() {
+        assert_eq!(is(0x1a).number(), Some(0x1a));
+        assert_eq!(Id::All.number(), None);
+        assert_eq!(Id::Any.number(), None);
     }
 }

@@ -173,6 +173,22 @@ pub enum Corruption {
     TooLong,
 }
 
+impl fmt::Display for Corruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Checksum { sent, computed, .. } => {
+                write!(
+                    f,
+                    "wrong checksum: {sent:02x} sent, {computed:02x} computed"
+                )
+            }
+            Self::Digits => f.write_str("checksum not two hexadecimal digits"),
+            Self::RunLength => f.write_str("malformed run"),
+            Self::TooLong => f.write_str("body past the limit"),
+        }
+    }
+}
+
 /// What made the frame being read corrupt, before its checksum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -251,6 +267,12 @@ impl Decoder {
     /// the limit it started under.
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
+    }
+
+    /// The limit of the frame being read, or of the last one read once it
+    /// is complete.
+    pub(crate) fn frame_limit(&self) -> usize {
+        self.reading
     }
 
     /// The frames `bytes` completes, in order; a frame they leave

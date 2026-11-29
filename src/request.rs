@@ -293,6 +293,17 @@ impl Action {
             Self::RangeStep { .. } => ActionKind::RangeStep,
         }
     }
+
+    /// The action without its signal: `C` as `c`, `S` as `s`, the others
+    /// as they are.
+    #[must_use]
+    pub fn without_signal(self) -> Self {
+        match self {
+            Self::ContinueSignal(_) => Self::Continue,
+            Self::StepSignal(_) => Self::Step,
+            Self::Continue | Self::Step | Self::Stop | Self::RangeStep { .. } => self,
+        }
+    }
 }
 
 /// A `vCont` action and the threads it applies to (none: every thread no
@@ -709,6 +720,102 @@ impl<'a> Request<'a> {
                 | Self::ReverseStep
         )
     }
+
+    /// The request's name as GDB's manual writes it, for messages: `m`,
+    /// `Hc`, `Z1`, `vCont?`, `QPassSignals`, `vFile:open`, `qXfer`... A
+    /// request the crate does not know is named by its body up to the
+    /// first `:`, `;` or `,`, as much of that as is UTF-8.
+    pub fn name(&self) -> &'a str {
+        match self {
+            Self::Supported(_) => "qSupported",
+            Self::StartNoAckMode => "QStartNoAckMode",
+            Self::PassSignals(_) => "QPassSignals",
+            Self::ProgramSignals(_) => "QProgramSignals",
+            Self::DisableRandomization(_) => "QDisableRandomization",
+            Self::HaltReason => "?",
+            Self::ReadRegisters => "g",
+            Self::WriteRegisters(_) => "G",
+            Self::ReadRegister(_) => "p",
+            Self::WriteRegister { .. } => "P",
+            Self::ReadMemory { .. } => "m",
+            Self::WriteMemory { .. } => "M",
+            Self::ReadMemoryBinary { .. } => "x",
+            Self::WriteMemoryBinary { .. } => "X",
+            Self::InsertBreakpoint(breakpoint) => breakpoint_name(true, breakpoint.ty),
+            Self::RemoveBreakpoint(breakpoint) => breakpoint_name(false, breakpoint.ty),
+            Self::SupportedActions => "vCont?",
+            Self::Resume(_) => "vCont",
+            Self::Continue(_) => "c",
+            Self::Step(_) => "s",
+            Self::ContinueSignal { .. } => "C",
+            Self::StepSignal { .. } => "S",
+            Self::ReverseContinue => "bc",
+            Self::ReverseStep => "bs",
+            Self::SetThread {
+                op: ThreadOp::General,
+                ..
+            } => "Hg",
+            Self::SetThread {
+                op: ThreadOp::Resume,
+                ..
+            } => "Hc",
+            Self::FirstThreads => "qfThreadInfo",
+            Self::NextThreads => "qsThreadInfo",
+            Self::CurrentThread => "qC",
+            Self::ThreadAlive(_) => "T",
+            Self::XferRead(_) => "qXfer",
+            Self::Monitor(_) => "qRcmd",
+            Self::Offsets => "qOffsets",
+            Self::Attached(_) => "qAttached",
+            Self::Detach(_) => "D",
+            Self::Kill => "k",
+            Self::MustReplyEmpty => "vMustReplyEmpty",
+            Self::ExtendedMode => "!",
+            Self::Attach(_) => "vAttach",
+            Self::KillProcess(_) => "vKill",
+            Self::TibAddress(_) => "qGetTIBAddr",
+            Self::HostInfo => "qHostInfo",
+            Self::ProcessInfo => "qProcessInfo",
+            Self::MemoryRegionInfo(_) => "qMemoryRegionInfo",
+            Self::ThreadStopInfo(_) => "qThreadStopInfo",
+            Self::WatchpointSupportInfo => "qWatchpointSupportInfo",
+            Self::File(file) => file.name(),
+            Self::Unknown(body) => unknown_name(body),
+        }
+    }
+}
+
+/// `Z` or `z` (as `insert` says) and the type's digit.
+fn breakpoint_name(insert: bool, ty: BreakpointType) -> &'static str {
+    match (insert, ty) {
+        (true, BreakpointType::Software) => "Z0",
+        (true, BreakpointType::Hardware) => "Z1",
+        (true, BreakpointType::WriteWatch) => "Z2",
+        (true, BreakpointType::ReadWatch) => "Z3",
+        (true, BreakpointType::AccessWatch) => "Z4",
+        (false, BreakpointType::Software) => "z0",
+        (false, BreakpointType::Hardware) => "z1",
+        (false, BreakpointType::WriteWatch) => "z2",
+        (false, BreakpointType::ReadWatch) => "z3",
+        (false, BreakpointType::AccessWatch) => "z4",
+    }
+}
+
+/// The name of a request the crate does not know: `body` up to the first
+/// `:`, `;` or `,`, as much of that as is UTF-8.
+fn unknown_name(body: &[u8]) -> &str {
+    let end = body
+        .iter()
+        .position(|byte| matches!(byte, b':' | b';' | b','))
+        .unwrap_or(body.len());
+    let name = body.get(..end).unwrap_or_default();
+    match core::str::from_utf8(name) {
+        Ok(name) => name,
+        Err(error) => name
+            .get(..error.valid_up_to())
+            .and_then(|valid| core::str::from_utf8(valid).ok())
+            .unwrap_or_default(),
+    }
 }
 
 /// `text` without a leading `0x` or `0X`.
@@ -1006,6 +1113,23 @@ pub enum FileRequest {
 }
 
 impl FileRequest {
+    /// The request's name as GDB's manual writes it: `vFile:open`,
+    /// `vFile:pread`...
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Open { .. } => "vFile:open",
+            Self::Close { .. } => "vFile:close",
+            Self::Pread { .. } => "vFile:pread",
+            Self::Pwrite { .. } => "vFile:pwrite",
+            Self::Fstat { .. } => "vFile:fstat",
+            Self::Stat { .. } => "vFile:stat",
+            Self::Lstat { .. } => "vFile:lstat",
+            Self::Unlink { .. } => "vFile:unlink",
+            Self::Readlink { .. } => "vFile:readlink",
+            Self::Setfs { .. } => "vFile:setfs",
+        }
+    }
+
     /// `operation:parameters`, after `vFile:`; `None` for an operation the
     /// crate does not know.
     ///
@@ -1409,6 +1533,44 @@ mod tests {
             for body in bodies {
                 assert_eq!(Request::parse(body).unwrap().expects(), expect, "{body:?}");
             }
+        }
+    }
+
+    #[test]
+    fn requests_are_named_as_the_manual_names_them() {
+        for (body, name) in [
+            (&b"vCont?"[..], "vCont?"),
+            (b"vCont;c", "vCont"),
+            (b"Hc-1", "Hc"),
+            (b"Hg0", "Hg"),
+            (b"QPassSignals:0e", "QPassSignals"),
+            (b"Z1,401000,1", "Z1"),
+            (b"z4,1000,8", "z4"),
+            (b"C05", "C"),
+            (b"bs", "bs"),
+            (b"vFile:pread:5,1000,0", "vFile:pread"),
+            (b"qXfer:features:read:target.xml:0,ffb", "qXfer"),
+            (b"vRun;2f62696e2f7368", "vRun"),
+            (b"QNonStop:1", "QNonStop"),
+            (b"qTStatus", "qTStatus"),
+            (b"q\xffx:1", "q"),
+        ] {
+            assert_eq!(Request::parse(body).unwrap().name(), name, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn an_action_without_its_signal_keeps_its_kind_of_motion() {
+        for (action, plain) in [
+            (Action::ContinueSignal(2), Action::Continue),
+            (Action::StepSignal(5), Action::Step),
+            (Action::Stop, Action::Stop),
+            (
+                Action::RangeStep { start: 1, end: 2 },
+                Action::RangeStep { start: 1, end: 2 },
+            ),
+        ] {
+            assert_eq!(action.without_signal(), plain);
         }
     }
 

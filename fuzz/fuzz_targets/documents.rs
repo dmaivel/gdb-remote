@@ -18,7 +18,7 @@ use std::fmt::Debug;
 use gdb_remote::Malformed;
 use gdb_remote::features::{self, Features};
 use gdb_remote::reply::{Status, ThreadList, ThreadLister, XferChunk};
-use gdb_remote::target::{Caps, Description, Layout, Loader, Part, g_layout};
+use gdb_remote::target::{Caps, Description, Layout, LoadError, Loader, Part, g_layout};
 use gdb_remote::xfer::{
     Auxv, Libraries, MemoryMap, Osdata, Reader, Svr4Libraries, Threads, XferError,
 };
@@ -209,30 +209,39 @@ fn load_description(bytes: &[u8]) {
     let mut loader = Loader::new(caps);
     let mut documents = bytes.split(|&byte| byte == 0);
     let mut fed = 0;
-    while let Some((annex, left)) = loader.next() {
+    let description = loop {
+        let (_, left) = loader.next().expect("a document asked for until the end");
         assert_eq!(left, caps.total_bytes - fed);
         let Some(document) = documents.next() else {
             return;
         };
-        let annex = annex.to_owned();
-        match loader.feed(&annex, document) {
-            Ok(whole) => {
+        match loader.feed(document) {
+            Ok(None) => fed += document.len(),
+            Ok(Some(description)) => {
                 fed += document.len();
-                assert_eq!(whole, loader.next().is_none());
+                assert!(fed <= caps.total_bytes);
+                assert!(loader.next().is_none());
+                break description;
             }
             Err(_) => {
                 assert!(loader.next().is_none());
-                assert!(loader.finish().is_none());
+                assert_eq!(loader.feed(document), Err(LoadError::NotAsked));
                 return;
             }
         }
-    }
-    let description = loader.finish().expect("whole once nothing is left to read");
+    };
+    assert_eq!(description.includes().count(), 0);
     let layout = Layout::of(&description).expect("every include in place");
     let registers = description.registers().expect("every include in place");
     assert_eq!(layout.registers.len(), registers.len());
     for register in &layout.registers {
-        assert!(layout.by_number(register.number).is_some());
+        let index = layout
+            .index_by_number(register.number)
+            .expect("every number found");
+        assert_eq!(
+            layout.registers.get(index).map(|found| found.number),
+            Some(register.number)
+        );
         assert!(register.offset.saturating_add(register.size) <= layout.g_len());
     }
 }

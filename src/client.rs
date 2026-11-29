@@ -175,6 +175,22 @@ impl Client {
         Ok(())
     }
 
+    /// Takes back the request or resume last sent, as if it was never
+    /// sent, for bytes that did not reach the server (a write that failed,
+    /// a connection lost): no reply is owed for it, its acknowledgment is
+    /// not awaited and a `-` does not ask for it; a resume taken back
+    /// leaves the target stopped. Replies owed to requests that timed out
+    /// before stay owed. Else, nothing changes.
+    pub fn cancel(&mut self) {
+        match self.state {
+            State::Awaiting { .. } | State::Running => {
+                self.state = State::Idle;
+                self.link.withdraw();
+            }
+            State::Idle => {}
+        }
+    }
+
     /// The caller stopped waiting. For a request the server acknowledged
     /// (or any, in no-ack mode), its reply is owed, and dropped when it
     /// comes; one it did not acknowledge is owed nothing, and a resume it
@@ -355,17 +371,13 @@ mod tests {
 
     use super::*;
     use crate::frame::{self, write_packet};
-    use crate::link::{Damaged, Nack, NoAckDamaged, Policy, TooLong};
+    use crate::link::{EarlyReply, GiveUp, NoAckDamaged, Policy};
 
-    const POLICY: Policy = Policy {
-        resends: Some(3),
-        nack: Nack::Awaited,
-        damaged: Damaged::Any,
-        damaged_in_a_row: Some(3),
-        no_ack_damaged: NoAckDamaged::Fail,
-        too_long: TooLong::AckThenFail,
-        notifications: false,
-    };
+    const POLICY: Policy = Policy::GDB
+        .with_early_reply(EarlyReply::Ack)
+        .with_give_up(GiveUp::Unanswered)
+        .with_no_ack_damaged(NoAckDamaged::Fail)
+        .with_notifications(false);
 
     fn client() -> Client {
         Client::new(Link::new(frame::DEFAULT_LIMIT, POLICY))
@@ -556,6 +568,38 @@ mod tests {
             ]
         );
         assert_eq!(client.stale(), 0);
+    }
+
+    #[test]
+    fn a_request_never_sent_is_taken_back() {
+        let mut client = client();
+        request(&mut client, &Request::ReadRegisters).unwrap();
+        receive(&mut client, b"+");
+        client.timed_out();
+        request(&mut client, &Request::CurrentThread).unwrap();
+        client.cancel();
+        // Nothing awaited, nothing owed but the reply that timed out, and
+        // a `-` asks for nothing.
+        assert!(!client.is_awaiting());
+        assert_eq!(client.stale(), 1);
+        assert_eq!(receive(&mut client, b"-"), (vec![], vec![]));
+        assert_eq!(
+            request(&mut client, &Request::CurrentThread),
+            Ok(framed(b"qC"))
+        );
+        client.cancel();
+        // A resume taken back leaves the target stopped.
+        resume(&mut client, &Request::Continue(None)).unwrap();
+        client.cancel();
+        assert!(!client.is_running());
+        assert_eq!(receive(&mut client, b"-"), (vec![], vec![]));
+        // The reply owed is dropped, the next is unrequested.
+        let mut bytes = framed(b"00");
+        bytes.extend(framed(b"OK"));
+        assert_eq!(
+            receive(&mut client, &bytes).0,
+            [ClientEvent::Unrequested(b"OK".to_vec())]
+        );
     }
 
     #[test]

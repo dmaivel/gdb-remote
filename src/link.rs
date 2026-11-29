@@ -21,6 +21,18 @@ use core::fmt;
 use crate::frame::{self, Corruption, Decoder, Frame, Kind};
 
 /// What a link does where the protocol leaves the choice to each side.
+///
+/// Start from [`Policy::GDB`] (a client, as GDB is one) or
+/// [`Policy::GDBSERVER`] (a server, as gdbserver is one) and change what
+/// differs with the `with_` methods:
+///
+/// ```
+/// use gdb_remote::link::{Policy, TooLong};
+///
+/// const POLICY: Policy = Policy::GDB.with_resends(None).with_too_long(TooLong::Fail);
+/// assert_eq!(POLICY.resends, None);
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// How many times a packet is sent again on `-` before
@@ -28,12 +40,18 @@ pub struct Policy {
     pub resends: Option<usize>,
     /// Which packet a `-` asks for.
     pub nack: Nack,
+    /// What a packet of the peer's is while the acknowledgment of the
+    /// packet sent is awaited.
+    pub early_reply: EarlyReply,
     /// Which damaged frames are answered `-` in acknowledgment mode.
     pub damaged: Damaged,
     /// How many damaged frames in a row are answered `-` before
     /// [`LinkError::Damaged`]; `None`: for ever. A packet that reads ends
     /// the row.
     pub damaged_in_a_row: Option<usize>,
+    /// How a row of damaged frames ends once
+    /// [`damaged_in_a_row`](Self::damaged_in_a_row) were answered `-`.
+    pub give_up: GiveUp,
     /// What a damaged frame is after `QStartNoAckMode`, when nothing can
     /// ask for it again.
     pub no_ack_damaged: NoAckDamaged,
@@ -42,6 +60,111 @@ pub struct Policy {
     /// Whether notifications are [`Event::Notification`]s; else they are
     /// dropped.
     pub notifications: bool,
+}
+
+impl Policy {
+    /// A client's, as GDB's `remote.c` has it: a packet is sent again on
+    /// `-` three times at most; a packet that comes before the `+` is an
+    /// old reply whose `+` was lost, answered `+` and dropped; a damaged
+    /// frame (a notification too) is answered `-` three times in a row,
+    /// the third followed by `+` ("ignoring packet error"); after
+    /// `QStartNoAckMode` the checksum is not checked. Notifications are
+    /// given. Where GDB has no rule, the link needs one: GDB grows its
+    /// buffer for any packet, and here a packet past the limit is answered
+    /// `+` and fails; GDB takes checksum digits that are not hexadecimal as
+    /// an error, and here they are damage like any other.
+    pub const GDB: Self = Self {
+        resends: Some(3),
+        nack: Nack::Awaited,
+        early_reply: EarlyReply::Drop,
+        damaged: Damaged::Any,
+        damaged_in_a_row: Some(3),
+        give_up: GiveUp::Acknowledged,
+        no_ack_damaged: NoAckDamaged::TakeBody,
+        too_long: TooLong::AckThenFail,
+        notifications: true,
+    };
+
+    /// A server's, as gdbserver's `remote-utils.cc` has it: a packet is
+    /// sent again until it is acknowledged; a packet whose checksum is
+    /// wrong is answered `-` for as long as it comes so, and anything else
+    /// that does not read fails; a packet past the limit is answered `-`
+    /// and fails; after `QStartNoAckMode` a damaged packet fails.
+    /// Notifications are dropped.
+    pub const GDBSERVER: Self = Self {
+        resends: None,
+        nack: Nack::Awaited,
+        early_reply: EarlyReply::Ack,
+        damaged: Damaged::Checksum,
+        damaged_in_a_row: None,
+        give_up: GiveUp::Unanswered,
+        no_ack_damaged: NoAckDamaged::Fail,
+        too_long: TooLong::NackThenFail,
+        notifications: false,
+    };
+
+    /// With [`resends`](Self::resends) set.
+    #[must_use]
+    pub const fn with_resends(mut self, resends: Option<usize>) -> Self {
+        self.resends = resends;
+        self
+    }
+
+    /// With [`nack`](Self::nack) set.
+    #[must_use]
+    pub const fn with_nack(mut self, nack: Nack) -> Self {
+        self.nack = nack;
+        self
+    }
+
+    /// With [`early_reply`](Self::early_reply) set.
+    #[must_use]
+    pub const fn with_early_reply(mut self, early_reply: EarlyReply) -> Self {
+        self.early_reply = early_reply;
+        self
+    }
+
+    /// With [`damaged`](Self::damaged) set.
+    #[must_use]
+    pub const fn with_damaged(mut self, damaged: Damaged) -> Self {
+        self.damaged = damaged;
+        self
+    }
+
+    /// With [`damaged_in_a_row`](Self::damaged_in_a_row) set.
+    #[must_use]
+    pub const fn with_damaged_in_a_row(mut self, damaged_in_a_row: Option<usize>) -> Self {
+        self.damaged_in_a_row = damaged_in_a_row;
+        self
+    }
+
+    /// With [`give_up`](Self::give_up) set.
+    #[must_use]
+    pub const fn with_give_up(mut self, give_up: GiveUp) -> Self {
+        self.give_up = give_up;
+        self
+    }
+
+    /// With [`no_ack_damaged`](Self::no_ack_damaged) set.
+    #[must_use]
+    pub const fn with_no_ack_damaged(mut self, no_ack_damaged: NoAckDamaged) -> Self {
+        self.no_ack_damaged = no_ack_damaged;
+        self
+    }
+
+    /// With [`too_long`](Self::too_long) set.
+    #[must_use]
+    pub const fn with_too_long(mut self, too_long: TooLong) -> Self {
+        self.too_long = too_long;
+        self
+    }
+
+    /// With [`notifications`](Self::notifications) set.
+    #[must_use]
+    pub const fn with_notifications(mut self, notifications: bool) -> Self {
+        self.notifications = notifications;
+        self
+    }
 }
 
 /// Which packet a `-` asks for. Either way a `-` read before a packet was
@@ -70,15 +193,39 @@ pub enum Damaged {
     Checksum,
 }
 
+/// What a packet of the peer's is while the acknowledgment of the packet
+/// sent is awaited.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyReply {
+    /// The reply, its `+` lost: the acknowledgment, and kept.
+    Ack,
+    /// An old reply, whose `+` was lost before the packet sent: answered
+    /// `+` and dropped, damaged or not, and the acknowledgment still
+    /// awaited.
+    Drop,
+}
+
+/// How a row of damaged frames ends once [`Policy::damaged_in_a_row`]
+/// were answered `-`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiveUp {
+    /// The next damaged frame is [`LinkError::Damaged`], unanswered.
+    Unanswered,
+    /// The last frame answered `-` is answered `+` too, so the peer sends
+    /// it no more, and is [`LinkError::Damaged`].
+    Acknowledged,
+}
+
 /// What a damaged frame is after `QStartNoAckMode`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoAckDamaged {
     /// [`LinkError::DamagedNoAck`].
     Fail,
-    /// A packet whose checksum is wrong is taken as sent; other damaged
-    /// frames are dropped. gdbserver's rule: nothing can ask for the
-    /// packet again.
+    /// A packet whose checksum is wrong is taken as sent, as nothing can
+    /// ask for it again; other damaged frames are dropped.
     TakeBody,
 }
 
@@ -91,6 +238,9 @@ pub enum TooLong {
     AckThenFail,
     /// [`LinkError::TooLong`], not answered.
     Fail,
+    /// Answered `-`, then [`LinkError::TooLong`]: the peer may send it
+    /// again, which will be as long.
+    NackThenFail,
     /// A damaged frame, as [`Policy::damaged`] and
     /// [`Policy::no_ack_damaged`] say.
     Damaged,
@@ -139,46 +289,30 @@ pub enum LinkError {
     /// ([`Damaged::Checksum`]).
     Malformed(Corruption),
     /// A packet came past the limit ([`TooLong::AckThenFail`],
-    /// [`TooLong::Fail`]).
-    TooLong,
+    /// [`TooLong::Fail`], [`TooLong::NackThenFail`]).
+    TooLong {
+        /// The limit it was read under.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused { times } => write!(f, "the peer refused a packet {times} times"),
-            Self::Damaged { corruption, times } => write!(
-                f,
-                "the peer sent a damaged frame {times} times in a row ({})",
-                describe(corruption)
-            ),
-            Self::DamagedNoAck(corruption) => write!(
-                f,
-                "the peer sent a damaged frame in no-ack mode ({})",
-                describe(corruption)
-            ),
-            Self::Malformed(corruption) => {
-                write!(
-                    f,
-                    "the peer sent a malformed frame ({})",
-                    describe(corruption)
-                )
+            Self::Refused { times } => write!(f, "packet refused {times} times"),
+            Self::Damaged { corruption, times } => {
+                write!(f, "{times} damaged frames in a row, the last: {corruption}")
             }
-            Self::TooLong => f.write_str("the peer sent a packet past the limit"),
+            Self::DamagedNoAck(corruption) => {
+                write!(f, "damaged frame in no-ack mode: {corruption}")
+            }
+            Self::Malformed(corruption) => write!(f, "malformed frame: {corruption}"),
+            Self::TooLong { limit } => write!(f, "packet longer than {limit} bytes"),
         }
     }
 }
 
 impl core::error::Error for LinkError {}
-
-fn describe(corruption: &Corruption) -> &'static str {
-    match corruption {
-        Corruption::Checksum { .. } => "a wrong checksum",
-        Corruption::Digits => "checksum digits not in hexadecimal",
-        Corruption::RunLength => "a malformed run",
-        Corruption::TooLong => "past the limit",
-    }
-}
 
 /// One side of a connection: the decoder, the mode, the last packet sent
 /// and the counts the [`Policy`] bounds.
@@ -272,6 +406,14 @@ impl Link {
         self.awaiting = false;
     }
 
+    /// Forgets the packet sent, as if it never was: its acknowledgment is
+    /// not awaited and no `-` asks for it.
+    pub(crate) fn withdraw(&mut self) {
+        self.awaiting = false;
+        self.refused = 0;
+        self.last.clear();
+    }
+
     /// The events `bytes` brings, in order; what they ask back (`+`, `-`,
     /// the last packet again) is appended to `out` as they are taken. A
     /// frame `bytes` leaves unfinished is completed by the bytes given
@@ -293,10 +435,20 @@ impl Link {
                     continue;
                 };
                 if self.awaiting && matches!(frame, Frame::Packet(_) | Frame::Corrupt(_)) {
-                    // The `+` was lost and the reply came.
-                    self.awaiting = false;
-                    pending = self.take(frame, out);
-                    return Some(Event::Acked);
+                    match self.policy.early_reply {
+                        // The `+` was lost and the reply came.
+                        EarlyReply::Ack => {
+                            self.awaiting = false;
+                            pending = self.take(frame, out);
+                            return Some(Event::Acked);
+                        }
+                        // An old reply: acknowledged so that it is not
+                        // sent again.
+                        EarlyReply::Drop => {
+                            out.push(frame::ACK);
+                            continue;
+                        }
+                    }
                 }
                 if let Some(event) = self.take(frame, out) {
                     return Some(event);
@@ -332,15 +484,27 @@ impl Link {
                 .policy
                 .notifications
                 .then_some(Event::Notification(body)),
-            Frame::Corrupt(Corruption::TooLong) => match self.policy.too_long {
-                TooLong::AckThenFail => {
-                    self.damaged = 0;
-                    self.acknowledge(out);
-                    Some(Event::Failed(LinkError::TooLong))
+            Frame::Corrupt(Corruption::TooLong) => {
+                let failed = Event::Failed(LinkError::TooLong {
+                    limit: self.decoder.frame_limit(),
+                });
+                match self.policy.too_long {
+                    TooLong::AckThenFail => {
+                        self.damaged = 0;
+                        self.acknowledge(out);
+                        Some(failed)
+                    }
+                    TooLong::Fail => Some(failed),
+                    TooLong::NackThenFail => {
+                        self.damaged = 0;
+                        if !self.no_ack {
+                            out.push(frame::NACK);
+                        }
+                        Some(failed)
+                    }
+                    TooLong::Damaged => self.damaged(Corruption::TooLong, out),
                 }
-                TooLong::Fail => Some(Event::Failed(LinkError::TooLong)),
-                TooLong::Damaged => self.damaged(Corruption::TooLong, out),
-            },
+            }
             Frame::Corrupt(corruption) => self.damaged(corruption, out),
         }
     }
@@ -412,12 +576,25 @@ impl Link {
             };
         }
         self.damaged = self.damaged.saturating_add(1);
-        if let Some(in_a_row) = self.policy.damaged_in_a_row
-            && self.damaged > in_a_row
-        {
+        if let Some(in_a_row) = self.policy.damaged_in_a_row {
             let times = self.damaged;
-            self.damaged = 0;
-            return Some(Event::Failed(LinkError::Damaged { corruption, times }));
+            let gives_up = match self.policy.give_up {
+                GiveUp::Unanswered => times > in_a_row,
+                GiveUp::Acknowledged => {
+                    let last = times >= in_a_row;
+                    if last {
+                        if times == in_a_row {
+                            out.push(frame::NACK);
+                        }
+                        out.push(frame::ACK);
+                    }
+                    last
+                }
+            };
+            if gives_up {
+                self.damaged = 0;
+                return Some(Event::Failed(LinkError::Damaged { corruption, times }));
+            }
         }
         out.push(frame::NACK);
         None
@@ -431,41 +608,26 @@ mod tests {
 
     use super::*;
 
-    /// A client giving up after three resends and three damaged packets
-    /// in a row, which acknowledges a packet past the limit before giving
-    /// up on it.
-    const CAPPED: Policy = Policy {
-        resends: Some(3),
-        nack: Nack::Awaited,
-        damaged: Damaged::Any,
-        damaged_in_a_row: Some(3),
-        no_ack_damaged: NoAckDamaged::Fail,
-        too_long: TooLong::AckThenFail,
-        notifications: false,
-    };
+    /// A client giving up after three resends and on a fourth damaged
+    /// packet in a row, which takes a reply before the `+` as the ack and
+    /// acknowledges a packet past the limit before giving up on it.
+    const CAPPED: Policy = Policy::GDB
+        .with_early_reply(EarlyReply::Ack)
+        .with_give_up(GiveUp::Unanswered)
+        .with_no_ack_damaged(NoAckDamaged::Fail)
+        .with_notifications(false);
 
     /// A client resending for ever, asking again only for a wrong
     /// checksum.
-    const PATIENT: Policy = Policy {
-        resends: None,
-        nack: Nack::Awaited,
-        damaged: Damaged::Checksum,
-        damaged_in_a_row: None,
-        no_ack_damaged: NoAckDamaged::Fail,
-        too_long: TooLong::Fail,
-        notifications: false,
-    };
+    const PATIENT: Policy = Policy::GDBSERVER.with_too_long(TooLong::Fail);
 
-    /// A server by gdbserver's rules.
-    const SERVER: Policy = Policy {
-        resends: None,
-        nack: Nack::LastSent,
-        damaged: Damaged::Any,
-        damaged_in_a_row: None,
-        no_ack_damaged: NoAckDamaged::TakeBody,
-        too_long: TooLong::Damaged,
-        notifications: false,
-    };
+    /// A server resending its last packet on any `-` after it, taking a
+    /// damaged body in no-ack mode.
+    const SERVER: Policy = Policy::GDBSERVER
+        .with_nack(Nack::LastSent)
+        .with_damaged(Damaged::Any)
+        .with_no_ack_damaged(NoAckDamaged::TakeBody)
+        .with_too_long(TooLong::Damaged);
 
     const LIMIT: usize = 16;
 
@@ -691,13 +853,16 @@ mod tests {
     #[test]
     fn a_packet_past_the_limit_is_as_the_policy_says() {
         let long = b"$aaaaaaaaaaaaaaaaaaaaaa#00";
+        let too_long = || vec![failed(LinkError::TooLong { limit: LIMIT })];
         for (policy, no_ack, events, out) in [
-            (CAPPED, false, vec![failed(LinkError::TooLong)], &b"+"[..]),
-            (CAPPED, true, vec![failed(LinkError::TooLong)], b""),
-            (PATIENT, false, vec![failed(LinkError::TooLong)], b""),
-            (PATIENT, true, vec![failed(LinkError::TooLong)], b""),
+            (CAPPED, false, too_long(), &b"+"[..]),
+            (CAPPED, true, too_long(), b""),
+            (PATIENT, false, too_long(), b""),
+            (PATIENT, true, too_long(), b""),
             (SERVER, false, vec![], b"-"),
             (SERVER, true, vec![], b""),
+            (Policy::GDBSERVER, false, too_long(), b"-"),
+            (Policy::GDBSERVER, true, too_long(), b""),
         ] {
             let mut link = link(policy, no_ack);
             assert_eq!(
@@ -706,6 +871,64 @@ mod tests {
                 "{policy:?}, no-ack {no_ack}"
             );
         }
+    }
+
+    #[test]
+    fn gdb_takes_a_packet_before_the_ack_for_an_old_reply() {
+        let mut link = link(Policy::GDB, false);
+        sent(&mut link, b"g");
+        // Answered `+` and dropped, whole or damaged; the `+` still
+        // awaited, and a `-` still asking for the packet.
+        assert_eq!(receive(&mut link, b"$OK#9a"), (vec![], b"+".to_vec()));
+        assert_eq!(receive(&mut link, BAD_SUM), (vec![], b"+".to_vec()));
+        assert!(link.awaiting_ack());
+        assert_eq!(receive(&mut link, b"-").1, b"$g#67");
+        assert_eq!(
+            receive(&mut link, b"+$00#60"),
+            (vec![Event::Acked, packet(b"00")], b"+".to_vec())
+        );
+    }
+
+    #[test]
+    fn gdb_answers_the_third_damaged_frame_in_a_row_with_a_plus_and_gives_up() {
+        let mut link = link(Policy::GDB, false);
+        assert_eq!(
+            receive(&mut link, &BAD_SUM.repeat(3)),
+            (
+                vec![failed(LinkError::Damaged {
+                    corruption: bad_sum(),
+                    times: 3
+                })],
+                b"---+".to_vec()
+            )
+        );
+        // The next row starts over.
+        assert_eq!(receive(&mut link, BAD_SUM), (vec![], b"-".to_vec()));
+        // Answered `-` none of the times, the first damaged frame is
+        // answered `+` and gives up.
+        let mut link = Link::new(LIMIT, Policy::GDB.with_damaged_in_a_row(Some(0)));
+        assert_eq!(
+            receive(&mut link, BAD_SUM),
+            (
+                vec![failed(LinkError::Damaged {
+                    corruption: bad_sum(),
+                    times: 1
+                })],
+                b"+".to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn gdb_takes_a_damaged_body_and_gdbserver_fails_without_acknowledgments() {
+        let mut link = link(Policy::GDB, true);
+        assert_eq!(receive(&mut link, BAD_SUM), (vec![packet(b"OK")], vec![]));
+        let mut link = Link::new(LIMIT, Policy::GDBSERVER);
+        link.start_no_ack();
+        assert_eq!(
+            receive(&mut link, BAD_SUM),
+            (vec![failed(LinkError::DamagedNoAck(bad_sum()))], vec![])
+        );
     }
 
     #[test]
@@ -791,9 +1014,16 @@ mod tests {
         assert_eq!(
             receive(&mut link, b"#34$OKO#e9"),
             (
-                vec![packet(b"OKOK"), failed(LinkError::TooLong)],
+                vec![packet(b"OKOK"), failed(LinkError::TooLong { limit: 2 })],
                 b"+".to_vec()
             )
+        );
+        // The limit a packet failed is the one it was read under.
+        assert_eq!(receive(&mut link, b"$OKO").0, []);
+        link.set_limit(LIMIT);
+        assert_eq!(
+            receive(&mut link, b"#e9").0,
+            [failed(LinkError::TooLong { limit: 2 })]
         );
     }
 }

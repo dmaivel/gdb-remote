@@ -10,43 +10,35 @@
 use gdb_remote::Request;
 use gdb_remote::client::{Client, ClientEvent};
 use gdb_remote::frame::{Corruption, Decoder, Frame, write_notification, write_packet};
-use gdb_remote::link::{Damaged, Event, Link, Nack, NoAckDamaged, Policy, TooLong};
+use gdb_remote::link::{
+    Damaged, EarlyReply, Event, GiveUp, Link, Nack, NoAckDamaged, Policy, TooLong,
+};
 use libfuzzer_sys::fuzz_target;
 
 const LIMIT: usize = 4096;
 
-const POLICIES: [Policy; 3] = [
-    // Capped resends and damaged packets, a packet past the limit
-    // acknowledged and failed.
-    Policy {
-        resends: Some(3),
-        nack: Nack::Awaited,
-        damaged: Damaged::Any,
-        damaged_in_a_row: Some(3),
-        no_ack_damaged: NoAckDamaged::Fail,
-        too_long: TooLong::AckThenFail,
-        notifications: false,
-    },
+const POLICIES: [Policy; 5] = [
+    Policy::GDB,
+    Policy::GDBSERVER,
+    // Capped resends and damaged packets, a reply before the `+` taken as
+    // it, a packet past the limit acknowledged and failed.
+    Policy::GDB
+        .with_early_reply(EarlyReply::Ack)
+        .with_give_up(GiveUp::Unanswered)
+        .with_no_ack_damaged(NoAckDamaged::Fail)
+        .with_notifications(false),
     // Resends for ever, only a wrong checksum asked for again.
-    Policy {
-        resends: None,
-        nack: Nack::Awaited,
-        damaged: Damaged::Checksum,
-        damaged_in_a_row: None,
-        no_ack_damaged: NoAckDamaged::Fail,
-        too_long: TooLong::Fail,
-        notifications: true,
-    },
-    // A server by gdbserver's rules.
-    Policy {
-        resends: None,
-        nack: Nack::LastSent,
-        damaged: Damaged::Any,
-        damaged_in_a_row: None,
-        no_ack_damaged: NoAckDamaged::TakeBody,
-        too_long: TooLong::Damaged,
-        notifications: true,
-    },
+    Policy::GDBSERVER
+        .with_too_long(TooLong::Fail)
+        .with_notifications(true),
+    // The last packet sent again on any `-`, every damaged frame asked
+    // for again, a damaged body taken in no-ack mode.
+    Policy::GDBSERVER
+        .with_nack(Nack::LastSent)
+        .with_damaged(Damaged::Any)
+        .with_no_ack_damaged(NoAckDamaged::TakeBody)
+        .with_too_long(TooLong::Damaged)
+        .with_notifications(true),
 ];
 
 /// The packet sent before the bytes are read.

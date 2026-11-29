@@ -197,6 +197,22 @@ impl Layout {
             .find(|register| register.number == number)
     }
 
+    /// The index in [`Self::registers`] of the register named `name`, the
+    /// first if several are.
+    pub fn index_by_name(&self, name: &str) -> Option<usize> {
+        self.registers
+            .iter()
+            .position(|register| register.name == name)
+    }
+
+    /// The index in [`Self::registers`] of the register numbered
+    /// `number`, the first if several are.
+    pub fn index_by_number(&self, number: u64) -> Option<usize> {
+        self.registers
+            .iter()
+            .position(|register| register.number == number)
+    }
+
     /// The bytes of a `g` reply holding every register.
     pub fn g_len(&self) -> usize {
         self.registers
@@ -241,10 +257,8 @@ enum Loading {
     /// The documents open: `target.xml` first (none before it is read),
     /// each including the next, with their annexes.
     Open(Vec<(String, Description)>),
-    /// Every document read and in place.
-    Whole(Description),
-    /// A document refused.
-    Failed,
+    /// The description given whole, or a document refused.
+    Ended,
 }
 
 impl Loader {
@@ -258,8 +272,8 @@ impl Loader {
     }
 
     /// The next document to fetch (`target.xml` first) and the most bytes
-    /// it may have; `None` once the description is whole, or a document
-    /// was refused.
+    /// it may have; `None` once [`Self::feed`] gave the description whole,
+    /// or refused a document.
     pub fn next(&self) -> Option<(&str, usize)> {
         let Loading::Open(open) = &self.state else {
             return None;
@@ -271,53 +285,47 @@ impl Loader {
         Some((annex, self.left))
     }
 
-    /// Takes the document `annex` that [`Self::next`] asked for; whether
-    /// the description is now whole. An error other than
+    /// Takes the document [`Self::next`] asked for; the description, every
+    /// document in place, once this one completes it. An error other than
     /// [`LoadError::NotAsked`] ends the loading.
     ///
     /// # Errors
     ///
-    /// [`LoadError::NotAsked`] if `annex` is not the document asked for;
+    /// [`LoadError::NotAsked`] if no document was asked for;
     /// [`LoadError::TooLong`] if the documents are together longer than
     /// the caps allow; [`LoadError::NotUtf8`] or [`LoadError::Malformed`]
     /// if the document does not read; [`LoadError::Cycle`] or
     /// [`LoadError::TooDeep`] if the next document it includes would
     /// include itself or nest too deep.
-    pub fn feed(&mut self, annex: &str, document: &[u8]) -> Result<bool, LoadError> {
-        if self.next().map(|(next, _)| next) != Some(annex) {
-            return Err(LoadError::NotAsked(annex.into()));
-        }
+    pub fn feed(&mut self, document: &[u8]) -> Result<Option<Description>, LoadError> {
+        let annex = self
+            .next()
+            .map(|(annex, _)| String::from(annex))
+            .ok_or(LoadError::NotAsked)?;
         let taken = self.take(annex, document);
-        if taken.is_err() {
-            self.state = Loading::Failed;
+        if !matches!(taken, Ok(None)) {
+            self.state = Loading::Ended;
         }
         taken
     }
 
-    /// The description once every document is in place; `None` before,
-    /// or after a document was refused.
-    pub fn finish(self) -> Option<Description> {
-        match self.state {
-            Loading::Whole(description) => Some(description),
-            Loading::Open(_) | Loading::Failed => None,
-        }
-    }
-
-    /// [`Self::feed`] for the document asked for.
-    fn take(&mut self, annex: &str, document: &[u8]) -> Result<bool, LoadError> {
+    /// [`Self::feed`] for the document `annex`, the one asked for.
+    fn take(&mut self, annex: String, document: &[u8]) -> Result<Option<Description>, LoadError> {
         self.left = self
             .left
             .checked_sub(document.len())
             .ok_or(LoadError::TooLong(self.caps.total_bytes))?;
-        let text = core::str::from_utf8(document).map_err(|_| LoadError::NotUtf8(annex.into()))?;
-        let description = Description::parse(text).map_err(|error| LoadError::Malformed {
-            annex: annex.into(),
-            error,
-        })?;
-        let Loading::Open(open) = &mut self.state else {
-            return Err(LoadError::NotAsked(annex.into()));
+        let Ok(text) = core::str::from_utf8(document) else {
+            return Err(LoadError::NotUtf8(annex));
         };
-        open.push((annex.into(), description));
+        let description = match Description::parse(text) {
+            Ok(description) => description,
+            Err(error) => return Err(LoadError::Malformed { annex, error }),
+        };
+        let Loading::Open(open) = &mut self.state else {
+            return Err(LoadError::NotAsked);
+        };
+        open.push((annex, description));
         // Each document whose includes are all in place goes in place in
         // the one including it, until one has an include left to read.
         while let Some((_, document)) = open.last() {
@@ -328,18 +336,17 @@ impl Loader {
                 if open.len() > self.caps.depth {
                     return Err(LoadError::TooDeep(self.caps.depth));
                 }
-                return Ok(false);
+                return Ok(None);
             }
             let Some((href, document)) = open.pop() else {
                 break;
             };
             let Some((_, including)) = open.last_mut() else {
-                self.state = Loading::Whole(document);
-                return Ok(true);
+                return Ok(Some(document));
             };
             including.include(&href, document);
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -364,8 +371,9 @@ pub enum LoadError {
     /// The documents are together longer than [`Caps::total_bytes`],
     /// given.
     TooLong(usize),
-    /// A document, by its annex, that [`Loader::next`] did not ask for.
-    NotAsked(String),
+    /// A document fed when [`Loader::next`] asked for none: the
+    /// description was given whole, or a document refused.
+    NotAsked,
 }
 
 impl fmt::Display for LoadError {
@@ -376,7 +384,7 @@ impl fmt::Display for LoadError {
             Self::Cycle(annex) => write!(f, "{annex} would include itself"),
             Self::TooDeep(depth) => write!(f, "includes nest deeper than {depth}"),
             Self::TooLong(bytes) => write!(f, "the description is longer than {bytes} bytes"),
-            Self::NotAsked(annex) => write!(f, "{annex} was not asked for"),
+            Self::NotAsked => f.write_str("no document was asked for"),
         }
     }
 }
@@ -721,12 +729,19 @@ mod tests {
                 .find(|(name, _)| *name == annex)
                 .map_or(&b""[..], |(_, text)| text.as_bytes());
             asked.push(annex.clone());
-            if let Err(error) = loader.feed(&annex, document) {
-                assert_eq!(loader.next(), None);
-                return (Err(error), asked);
+            match loader.feed(document) {
+                Ok(None) => {}
+                Ok(Some(description)) => {
+                    assert_eq!(loader.next(), None);
+                    return (Ok(description), asked);
+                }
+                Err(error) => {
+                    assert_eq!(loader.next(), None);
+                    return (Err(error), asked);
+                }
             }
         }
-        (Ok(loader.finish().unwrap()), asked)
+        panic!("the loader asked for nothing before the description was whole");
     }
 
     /// `documents` borrowed, for [`load`].
@@ -777,6 +792,10 @@ mod tests {
         assert_eq!(layout.by_number(18), layout.registers.get(3));
         assert_eq!(layout.by_number(1), None);
         assert_eq!(layout.by_name("pc"), None);
+        assert_eq!(layout.index_by_name("eflags"), Some(2));
+        assert_eq!(layout.index_by_number(18), Some(3));
+        assert_eq!(layout.index_by_number(1), None);
+        assert_eq!(layout.index_by_name("pc"), None);
         assert_eq!(layout.g_len(), 28);
         assert_eq!(
             layout
@@ -913,34 +932,26 @@ mod tests {
         };
         let mut loader = Loader::new(caps);
         assert_eq!(loader.next(), Some(("target.xml", 64)));
-        assert_eq!(
-            loader.feed("a.xml", b"<target/>"),
-            Err(LoadError::NotAsked("a.xml".into()))
-        );
         let root = br#"<target><xi:include href="a.xml"/></target>"#;
-        assert_eq!(loader.feed("target.xml", root), Ok(false));
+        assert_eq!(loader.feed(root), Ok(None));
         assert_eq!(loader.next(), Some(("a.xml", 64 - root.len())));
         assert_eq!(
-            loader.feed("a.xml", b"\xff"),
+            loader.feed(b"\xff"),
             Err(LoadError::NotUtf8("a.xml".into()))
         );
         assert_eq!(loader.next(), None);
-        assert_eq!(loader.finish(), None);
+        assert_eq!(loader.feed(b"<target/>"), Err(LoadError::NotAsked));
 
         let mut loader = Loader::new(caps);
         assert!(matches!(
-            loader.feed("target.xml", b"<target>"),
+            loader.feed(b"<target>"),
             Err(LoadError::Malformed { annex, .. }) if annex == "target.xml"
         ));
-        assert_eq!(loader.finish(), None);
+        assert_eq!(loader.next(), None);
 
         let mut loader = Loader::new(caps);
-        assert_eq!(loader.feed("target.xml", b"<target/>"), Ok(true));
+        assert_eq!(loader.feed(b"<target/>"), Ok(Some(Description::default())));
         assert_eq!(loader.next(), None);
-        assert_eq!(
-            loader.feed("target.xml", b"<target/>"),
-            Err(LoadError::NotAsked("target.xml".into()))
-        );
-        assert_eq!(loader.finish(), Some(Description::default()));
+        assert_eq!(loader.feed(b"<target/>"), Err(LoadError::NotAsked));
     }
 }

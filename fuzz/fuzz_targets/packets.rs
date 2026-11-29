@@ -21,6 +21,9 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|body: &[u8]| {
     let mut out = Vec::new();
     if let Ok(request) = Request::parse(body) {
+        if let Request::Unknown(_) = request {
+            assert!(body.starts_with(request.name().as_bytes()));
+        }
         request.write(&mut out);
         let again = Request::parse(&out);
         assert_eq!(again.as_ref().map(Request::expects), Ok(request.expects()));

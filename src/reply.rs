@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::features::{self, Feature};
+use crate::features::Features;
 use crate::frame::{ESCAPE, escape, needs_escape, unescape};
 use crate::request::{Action, ActionKind};
 use crate::thread::ThreadId;
@@ -39,6 +39,26 @@ pub enum ErrorCode<'a> {
     Number(u8),
     /// `E.` and a text.
     Text(&'a [u8]),
+}
+
+/// The error as it was sent: `E01`, or `E.` and the text (bytes that are
+/// not UTF-8 shown as U+FFFD).
+impl fmt::Display for ErrorCode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number(number) => write!(f, "E{number:02x}"),
+            Self::Text(text) => {
+                f.write_str("E.")?;
+                for chunk in text.utf8_chunks() {
+                    f.write_str(chunk.valid())?;
+                    if !chunk.invalid().is_empty() {
+                        f.write_str("\u{fffd}")?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl<'a> Status<'a> {
@@ -129,17 +149,7 @@ pub enum Unexpected<'a> {
 impl fmt::Display for Unexpected<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Error(ErrorCode::Number(number)) => write!(f, "error E{number:02x}"),
-            Self::Error(ErrorCode::Text(text)) => {
-                f.write_str("error E.")?;
-                for chunk in text.utf8_chunks() {
-                    f.write_str(chunk.valid())?;
-                    if !chunk.invalid().is_empty() {
-                        f.write_str("\u{fffd}")?;
-                    }
-                }
-                Ok(())
-            }
+            Self::Error(code) => write!(f, "error {code}"),
             Self::Unsupported => f.write_str("the empty reply: not supported"),
             Self::Ok => f.write_str("`OK` where data belonged"),
             Self::Data(_) => f.write_str("data where `OK` belonged"),
@@ -482,8 +492,8 @@ pub enum BinaryUpload {
 
 impl BinaryUpload {
     /// The way a server's features say: GDB's with `binary-upload+`.
-    pub fn of(features: &[Feature<'_>]) -> Option<Self> {
-        features::supports(features, "binary-upload").then_some(Self::Gdb)
+    pub fn of(features: &Features) -> Option<Self> {
+        features.supports("binary-upload").then_some(Self::Gdb)
     }
 
     /// The way a server answers the probe `x0,0`, as GDB tells them apart:
@@ -576,18 +586,14 @@ impl FileReply {
         }
     }
 
-    /// The result, if not negative.
+    /// The result (a file descriptor, a count, or 0), if not negative.
     ///
     /// # Errors
     ///
     /// The error number of a negative result: the reply's, else
     /// [`errno::EUNKNOWN`].
-    pub fn result(&self) -> Result<i64, u64> {
-        if self.result < 0 {
-            Err(self.errno.unwrap_or(errno::EUNKNOWN))
-        } else {
-            Ok(self.result)
-        }
+    pub fn result(&self) -> Result<u64, u64> {
+        u64::try_from(self.result).map_err(|_| self.errno.unwrap_or(errno::EUNKNOWN))
     }
 
     /// `F result[,errno][;attachment]`.
@@ -990,6 +996,7 @@ mod tests {
         assert_eq!(Expect::Stop.check(b"T05"), Ok(&b"T05"[..]));
         let text = Unexpected::Error(ErrorCode::Text(b"no \xff"));
         assert_eq!(format!("{text}"), "error E.no \u{fffd}");
+        assert_eq!(format!("{}", ErrorCode::Number(0x1f)), "E1f");
     }
 
     #[test]
@@ -1081,6 +1088,10 @@ mod tests {
 
     #[test]
     fn binary_memory_reads_in_either_dialect() {
+        let features = Features::parse(b"PacketSize=4000;binary-upload+").unwrap();
+        assert_eq!(BinaryUpload::of(&features), Some(BinaryUpload::Gdb));
+        let features = Features::parse(b"PacketSize=4000;binary-upload-").unwrap();
+        assert_eq!(BinaryUpload::of(&features), None);
         assert_eq!(BinaryUpload::probe(b"b"), Some(BinaryUpload::Gdb));
         assert_eq!(BinaryUpload::probe(b"OK"), Some(BinaryUpload::Lldb));
         assert_eq!(BinaryUpload::probe(b""), None);
