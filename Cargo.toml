@@ -2,7 +2,9 @@
 name = "gdb-remote"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+# The oldest Rust that builds it (let chains, `<[T]>::as_chunks`: 1.88);
+# CI's `msrv` job tests it there. Development uses rust-toolchain.toml's.
+rust-version = "1.88"
 description = "The GDB Remote Serial Protocol without I/O: framing and the packets of GDB and LLDB, parsed and written, for clients and servers."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dmaivel/gdb-remote"
