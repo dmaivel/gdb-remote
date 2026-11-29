@@ -1,10 +1,12 @@
 //! The documents a `qXfer` read returns besides target descriptions
 //! ([`crate::target`]): the thread list (`threads`), the loaded libraries
-//! (`libraries`), the memory map (`memory-map`), and data about the
-//! operating system such as its processes (`osdata`). Each reads as GDB
-//! reads it and is written as gdbserver writes it; a server answers each
-//! read with [`XferChunk::window`](crate::reply::XferChunk::window) over
-//! the written document.
+//! (`libraries`, and `libraries-svr4` as Linux and the BSDs list them),
+//! the memory map (`memory-map`), data about the operating system such as
+//! its processes (`osdata`), and the auxiliary vector (`auxv`, binary).
+//! Each reads as GDB reads it and is written as gdbserver writes it; a
+//! server answers each read with
+//! [`XferChunk::window`](crate::reply::XferChunk::window) over the written
+//! document.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -187,6 +189,172 @@ impl Libraries {
             out.push_str("</library>\n");
         }
         out.push_str("</library-list>\n");
+    }
+}
+
+/// The loaded libraries as SVR4 systems (Linux, the BSDs) list them
+/// (`qXfer:libraries-svr4:read`): the dynamic linker's `link_map`
+/// entries. The program itself is not among them; `main_lm` is its entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Svr4Libraries {
+    /// The program's own `link_map` entry, if given.
+    pub main_lm: Option<u64>,
+    /// The libraries, in the dynamic linker's order.
+    pub libraries: Vec<Svr4Library>,
+}
+
+/// A library in an SVR4 library list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Svr4Library {
+    /// Its file's name, as the dynamic linker has it.
+    pub name: String,
+    /// Its `link_map` entry.
+    pub lm: u64,
+    /// How far it is loaded from the addresses it was linked at
+    /// (`l_addr`): its base, for a shared object linked at 0.
+    pub l_addr: u64,
+    /// Its dynamic section (`l_ld`).
+    pub l_ld: u64,
+    /// Its linker namespace (`lmid`), if given (GDB 13 and later).
+    pub lmid: Option<u64>,
+}
+
+impl Svr4Libraries {
+    /// A `<library-list-svr4>` document.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed`] if the XML does not read, its root is not
+    /// `<library-list-svr4>`, or a library lacks its name, `lm`, `l_addr`
+    /// or `l_ld`, or a number does not read.
+    pub fn parse(xml: &str) -> Result<Self, Malformed> {
+        let root = root(xml, "library-list-svr4")?;
+        let libraries = root
+            .children("library")
+            .map(|library| {
+                Ok(Svr4Library {
+                    name: library.required("name")?.into(),
+                    lm: number(library.required("lm")?)?,
+                    l_addr: number(library.required("l_addr")?)?,
+                    l_ld: number(library.required("l_ld")?)?,
+                    lmid: library.number("lmid")?,
+                })
+            })
+            .collect::<Result<_, Malformed>>()?;
+        Ok(Self {
+            main_lm: root.number("main-lm")?,
+            libraries,
+        })
+    }
+
+    /// Appends the document.
+    pub fn write(&self, out: &mut String) {
+        out.push_str(DECLARATION);
+        out.push_str("<library-list-svr4 version=\"1.0\"");
+        if let Some(main_lm) = self.main_lm {
+            let _ = write!(out, " main-lm=\"{main_lm:#x}\"");
+        }
+        out.push_str(">\n");
+        for library in &self.libraries {
+            out.push_str("<library");
+            attribute(out, "name", &library.name);
+            let _ = write!(
+                out,
+                " lm=\"{:#x}\" l_addr=\"{:#x}\" l_ld=\"{:#x}\"",
+                library.lm, library.l_addr, library.l_ld
+            );
+            if let Some(lmid) = library.lmid {
+                let _ = write!(out, " lmid=\"{lmid:#x}\"");
+            }
+            out.push_str("/>\n");
+        }
+        out.push_str("</library-list-svr4>\n");
+    }
+}
+
+/// The auxiliary vector (`qXfer:auxv:read`): what the kernel told the
+/// program at its start, as pairs of a type (`AT_ENTRY`, ...) and a value,
+/// each a target word. Binary, not XML.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Auxv {
+    /// The entries in order, up to and without the `AT_NULL` that ends
+    /// them.
+    pub entries: Vec<(u64, u64)>,
+}
+
+impl Auxv {
+    /// `AT_PHDR`: where the program's headers are.
+    pub const PHDR: u64 = 3;
+    /// `AT_PAGESZ`: the page size.
+    pub const PAGESZ: u64 = 6;
+    /// `AT_BASE`: where the dynamic linker is loaded.
+    pub const BASE: u64 = 7;
+    /// `AT_ENTRY`: the program's entry point, where it is loaded.
+    pub const ENTRY: u64 = 9;
+    /// `AT_SYSINFO_EHDR`: where the vDSO is.
+    pub const SYSINFO_EHDR: u64 = 33;
+
+    /// The vector in `bytes`, of words of `width` bytes (4 or 8) in the
+    /// target's order (`big_endian`), read up to its `AT_NULL` or its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed`] if `width` is not 4 or 8, or the bytes end inside an
+    /// entry.
+    pub fn parse(bytes: &[u8], width: usize, big_endian: bool) -> Result<Self, Malformed> {
+        if !matches!(width, 4 | 8) {
+            return Err(Malformed("auxv word size"));
+        }
+        let word = |chunk: &[u8]| {
+            let shift = |value: u64, byte: &u8| (value << 8) | u64::from(*byte);
+            if big_endian {
+                chunk.iter().fold(0, shift)
+            } else {
+                chunk.iter().rev().fold(0, shift)
+            }
+        };
+        let mut entries = Vec::new();
+        for pair in bytes.chunks(width * 2) {
+            let (kind, value) = pair.split_at_checked(width).ok_or(Malformed("auxv"))?;
+            if value.len() != width {
+                return Err(Malformed("auxv"));
+            }
+            let kind = word(kind);
+            if kind == 0 {
+                break;
+            }
+            entries.push((kind, word(value)));
+        }
+        Ok(Self { entries })
+    }
+
+    /// The value of the first entry of type `kind`.
+    pub fn get(&self, kind: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| *entry == kind)
+            .map(|(_, value)| *value)
+    }
+
+    /// Appends the vector, its `AT_NULL` last, in words of `width` bytes
+    /// (4 or 8; values cut to it) in the target's order.
+    pub fn write(&self, out: &mut Vec<u8>, width: usize, big_endian: bool) {
+        let word = |out: &mut Vec<u8>, value: u64| {
+            if big_endian {
+                out.extend(
+                    value
+                        .to_be_bytes()
+                        .iter()
+                        .skip(8usize.saturating_sub(width)),
+                );
+            } else {
+                out.extend(value.to_le_bytes().iter().take(width));
+            }
+        };
+        for &(kind, value) in self.entries.iter().chain([&(0, 0)]) {
+            word(out, kind);
+            word(out, value);
+        }
     }
 }
 
@@ -474,6 +642,79 @@ mod tests {
             "<library-list><library name=\"a\"><segment/></library></library-list>",
         ] {
             assert!(Libraries::parse(xml).is_err(), "{xml}");
+        }
+    }
+
+    #[test]
+    fn an_svr4_list_reads_as_gdbserver_wrote_it_and_writes_back() {
+        // gdbserver 17.2, /bin/sh stopped after the dynamic linker ran.
+        let xml = "<library-list-svr4 version=\"1.0\" main-lm=\"0x7ffff7ffe3c0\">\
+                   <library name=\"linux-vdso.so.1\" lm=\"0x7ffff7ffe9a0\" l_addr=\"0x7ffff7fbc000\" l_ld=\"0x7ffff7fbc538\" lmid=\"0x7ffff7ffdb58\"/>\
+                   <library name=\"/usr/lib/libc.so.6\" lm=\"0x7ffff7f615b0\" l_addr=\"0x7ffff7c00000\" l_ld=\"0x7ffff7e18940\" lmid=\"0x7ffff7ffdb58\"/>\
+                   </library-list-svr4>";
+        let list = Svr4Libraries::parse(xml).unwrap();
+        assert_eq!(list.main_lm, Some(0x7fff_f7ff_e3c0));
+        assert_eq!(
+            list.libraries.get(1),
+            Some(&Svr4Library {
+                name: "/usr/lib/libc.so.6".into(),
+                lm: 0x7fff_f7f6_15b0,
+                l_addr: 0x7fff_f7c0_0000,
+                l_ld: 0x7fff_f7e1_8940,
+                lmid: Some(0x7fff_f7ff_db58),
+            })
+        );
+        assert_eq!(
+            Svr4Libraries::parse(&written(|out| list.write(out))),
+            Ok(list)
+        );
+        // Before the dynamic linker has run: no libraries.
+        assert_eq!(
+            Svr4Libraries::parse("<library-list-svr4 version=\"1.0\"/>"),
+            Ok(Svr4Libraries::default())
+        );
+        for xml in [
+            "<library-list-svr4><library name=\"a\" lm=\"1\" l_addr=\"2\"/></library-list-svr4>",
+            "<library-list-svr4><library lm=\"1\" l_addr=\"2\" l_ld=\"3\"/></library-list-svr4>",
+            "<library-list-svr4 main-lm=\"x\"/>",
+            "<library-list/>",
+        ] {
+            assert!(Svr4Libraries::parse(xml).is_err(), "{xml}");
+        }
+    }
+
+    #[test]
+    fn the_auxiliary_vector_reads_to_its_end_in_the_targets_words() {
+        // gdbserver 17.2's first entries for /bin/sh (x86-64), then AT_NULL.
+        let entries = vec![(33, 0x7fff_f7fb_c000), (6, 0x1000), (3, 0x5555_5555_4040)];
+        let auxv = Auxv { entries };
+        let mut bytes = Vec::new();
+        auxv.write(&mut bytes, 8, false);
+        assert_eq!(bytes.len(), 4 * 16);
+        assert_eq!(bytes.get(..8), Some(&33u64.to_le_bytes()[..]));
+        assert_eq!(Auxv::parse(&bytes, 8, false).as_ref(), Ok(&auxv));
+        assert_eq!(auxv.get(Auxv::SYSINFO_EHDR), Some(0x7fff_f7fb_c000));
+        assert_eq!(auxv.get(Auxv::ENTRY), None);
+        // A 32-bit big-endian target, values cut to its words.
+        let narrow = Auxv {
+            entries: vec![(Auxv::ENTRY, 0x1_0000_0400)],
+        };
+        let mut bytes = Vec::new();
+        narrow.write(&mut bytes, 4, true);
+        assert_eq!(bytes, [0, 0, 0, 9, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            Auxv::parse(&bytes, 4, true).map(|auxv| auxv.get(Auxv::ENTRY)),
+            Ok(Some(0x400))
+        );
+        // Entries after AT_NULL are not read; a cut entry is malformed.
+        let mut ended = bytes.clone();
+        ended.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 1]);
+        assert_eq!(
+            Auxv::parse(&ended, 4, true).map(|auxv| auxv.entries.len()),
+            Ok(1)
+        );
+        for (bytes, width) in [(&bytes[..12], 4), (&bytes[..], 3)] {
+            assert!(Auxv::parse(bytes, width, true).is_err(), "{width}");
         }
     }
 

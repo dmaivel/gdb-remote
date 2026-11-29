@@ -40,6 +40,16 @@ pub(crate) fn read_byte(hex: &[u8]) -> Result<u8, Malformed> {
     }
 }
 
+/// The number `hex` spells if it fits a byte, in as many digits as it
+/// has: an exit status or a terminating signal, which gdbserver writes
+/// without leading zeros (`W7`) and GDB reads with `strtoul`.
+pub(crate) fn read_small(hex: &[u8]) -> Result<u8, Malformed> {
+    read_number(hex)
+        .ok()
+        .and_then(|number| u8::try_from(number).ok())
+        .ok_or(Malformed("hex byte"))
+}
+
 /// Appends `byte` as two digits.
 pub(crate) fn write_byte(out: &mut Vec<u8>, byte: u8) {
     out.extend_from_slice(&[digit(byte >> 4), digit(byte & 0xf)]);

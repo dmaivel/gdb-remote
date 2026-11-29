@@ -118,7 +118,7 @@ impl<'a> StopReply<'a> {
                     }
                     None => (rest, None),
                 };
-                let status = hex::read_byte(status)?;
+                let status = hex::read_small(status)?;
                 Ok(if letter == b'W' {
                     Self::Exited { status, process }
                 } else {
@@ -131,7 +131,7 @@ impl<'a> StopReply<'a> {
             b'w' => {
                 let (status, thread) = split_once(rest, b';').ok_or(Malformed("stop reply"))?;
                 Ok(Self::ThreadExited {
-                    status: hex::read_byte(status)?,
+                    status: hex::read_small(status)?,
                     thread: ThreadId::parse(thread)?,
                 })
             }
@@ -394,6 +394,30 @@ mod tests {
             StopReply::parse(b"O48690a"),
             Ok(StopReply::Output(b"Hi\n".to_vec()))
         );
+    }
+
+    #[test]
+    fn an_exit_status_without_a_leading_zero_reads_as_gdbserver_writes_it() {
+        // gdbserver 17.2 with `multiprocess+`.
+        let process = Some(Id::parse(b"19f2b6").unwrap());
+        assert_eq!(
+            StopReply::parse(b"W7;process:19f2b6"),
+            Ok(StopReply::Exited { status: 7, process })
+        );
+        assert_eq!(
+            StopReply::parse(b"Xe;process:19f2b6"),
+            Ok(StopReply::Terminated {
+                signal: 0xe,
+                process
+            })
+        );
+        assert_eq!(
+            StopReply::parse(b"w1;p1.2").map(|reply| written(&reply)),
+            Ok(b"w01;p1.2".to_vec())
+        );
+        for body in [&b"W100"[..], b"X", b"W7;process:"] {
+            assert!(StopReply::parse(body).is_err(), "{body:?}");
+        }
     }
 
     #[test]

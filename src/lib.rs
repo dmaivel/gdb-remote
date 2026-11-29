@@ -20,6 +20,8 @@
 //!   `vFile` results.
 //! - [`stop`]: stop replies (why the target stopped, or that it exited)
 //!   and console output.
+//! - [`signal`]: signals by GDB's numbers, which every packet carrying one
+//!   uses whatever the target, and their names.
 //! - [`features`]: `qSupported` features, the client's and the server's.
 //! - [`target`]: target descriptions (`target.xml` and the documents it
 //!   includes): the architecture, the registers numbered, and where each
@@ -72,6 +74,7 @@ pub mod hex;
 pub mod lldb;
 pub mod reply;
 pub mod request;
+pub mod signal;
 pub mod stop;
 pub mod target;
 pub mod thread;

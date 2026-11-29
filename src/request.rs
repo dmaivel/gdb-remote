@@ -17,6 +17,17 @@ pub enum Request<'a> {
     Supported(Vec<Feature<'a>>),
     /// `QStartNoAckMode`: no more `+` and `-` after the reply.
     StartNoAckMode,
+    /// `QPassSignals`: the signals (by GDB's numbers, [`signal`](crate::signal))
+    /// the server gives the program at once, without stopping; none if
+    /// empty.
+    PassSignals(Vec<u8>),
+    /// `QProgramSignals`: the signals the program may be given when it
+    /// is resumed with one; any if the request was never sent, none if
+    /// empty.
+    ProgramSignals(Vec<u8>),
+    /// `QDisableRandomization`: whether a program the server starts from
+    /// now runs without address space randomization.
+    DisableRandomization(bool),
     /// `?`: why the target stopped (a stop reply).
     HaltReason,
     /// `g`: every register.
@@ -408,6 +419,19 @@ impl<'a> Request<'a> {
         if let Some(list) = body.strip_prefix(b"qSupported:") {
             return Ok(Self::Supported(features::parse_list(list)?));
         }
+        if let Some(list) = body.strip_prefix(b"QPassSignals:") {
+            return read_signals(list).map(Self::PassSignals);
+        }
+        if let Some(list) = body.strip_prefix(b"QProgramSignals:") {
+            return read_signals(list).map(Self::ProgramSignals);
+        }
+        if let Some(value) = body.strip_prefix(b"QDisableRandomization:") {
+            return match value {
+                b"1" => Ok(Self::DisableRandomization(true)),
+                b"0" => Ok(Self::DisableRandomization(false)),
+                _ => Err(Malformed("QDisableRandomization request")),
+            };
+        }
         if let Some(actions) = body.strip_prefix(b"vCont;") {
             return actions
                 .split(|&byte| byte == b';')
@@ -462,6 +486,9 @@ impl<'a> Request<'a> {
                 }
             }
             Self::StartNoAckMode => out.extend_from_slice(b"QStartNoAckMode"),
+            Self::PassSignals(signals) => write_signals(out, b"QPassSignals:", signals),
+            Self::ProgramSignals(signals) => write_signals(out, b"QProgramSignals:", signals),
+            Self::DisableRandomization(on) => write_flag(out, b"QDisableRandomization:", *on),
             Self::HaltReason => out.push(b'?'),
             Self::ReadRegisters => out.push(b'g'),
             Self::WriteRegisters(value) => {
@@ -559,6 +586,35 @@ fn strip_0x(text: &[u8]) -> &[u8] {
     text.strip_prefix(b"0x")
         .or_else(|| text.strip_prefix(b"0X"))
         .unwrap_or(text)
+}
+
+/// The signals a `QPassSignals` or `QProgramSignals` list names, `;`
+/// between them, each in hexadecimal (GDB writes two digits, a server
+/// reads any).
+fn read_signals(list: &[u8]) -> Result<Vec<u8>, Malformed> {
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    list.split(|&byte| byte == b';')
+        .map(hex::read_small)
+        .collect()
+}
+
+/// Appends `name` and `signals`, two digits each, `;` between them.
+fn write_signals(out: &mut Vec<u8>, name: &[u8], signals: &[u8]) {
+    out.extend_from_slice(name);
+    for (at, signal) in signals.iter().enumerate() {
+        if at > 0 {
+            out.push(b';');
+        }
+        hex::write_byte(out, *signal);
+    }
+}
+
+/// Appends `name` and `flag` as `1` or `0`.
+fn write_flag(out: &mut Vec<u8>, name: &[u8], flag: bool) {
+    out.extend_from_slice(name);
+    out.push(if flag { b'1' } else { b'0' });
 }
 
 /// `name`, and `separator` and the process if there is one.
@@ -950,10 +1006,30 @@ mod tests {
     }
 
     #[test]
+    fn signal_lists_read_any_digits_and_refuse_what_is_not_one() {
+        assert_eq!(
+            Request::parse(b"QPassSignals:e;1e"),
+            Ok(Request::PassSignals(alloc::vec![0xe, 0x1e]))
+        );
+        for body in [
+            &b"QPassSignals:0e;"[..],
+            b"QProgramSignals:100",
+            b"QDisableRandomization:",
+        ] {
+            assert!(Request::parse(body).is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
     fn requests_read_as_gdb_writes_them_and_write_back() {
         for body in [
             &b"qSupported:multiprocess+;swbreak+;xmlRegisters=i386"[..],
             b"QStartNoAckMode",
+            b"QPassSignals:0e;14;1e",
+            b"QPassSignals:",
+            b"QProgramSignals:0e",
+            b"QDisableRandomization:1",
+            b"QDisableRandomization:0",
             b"?",
             b"g",
             b"G00ff",
