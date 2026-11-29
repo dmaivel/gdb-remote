@@ -4,17 +4,31 @@
 //! out in a `g` reply by number, each where the one before ends. The
 //! auxiliary vector, binary, likewise on the bytes, in every word size and
 //! order.
+//!
+//! And the readers a client runs on what a server sends, the bytes split
+//! into replies: a `qXfer` read window by window, a thread list part by
+//! part, and a target description document by document. Each takes no
+//! more than its limits allow and ends however the server answers. A
+//! feature list kept owned reads as the borrowed one.
 
 #![no_main]
 
 use std::fmt::Debug;
 
 use gdb_remote::Malformed;
-use gdb_remote::target::{Description, Part, g_layout};
-use gdb_remote::xfer::{Auxv, Libraries, MemoryMap, Osdata, Svr4Libraries, Threads};
+use gdb_remote::features::{self, Features};
+use gdb_remote::reply::{Status, ThreadList, ThreadLister, XferChunk};
+use gdb_remote::target::{Caps, Description, Layout, Loader, Part, g_layout};
+use gdb_remote::xfer::{
+    Auxv, Libraries, MemoryMap, Osdata, Reader, Svr4Libraries, Threads, XferError,
+};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {
+    owned_features(bytes);
+    read_windows(bytes);
+    list_threads(bytes);
+    load_description(bytes);
     for (width, big_endian) in [(4, false), (4, true), (8, false), (8, true)] {
         if let Ok(auxv) = Auxv::parse(bytes, width, big_endian) {
             let mut written = Vec::new();
@@ -65,4 +79,160 @@ fn round_trip<T: Debug + PartialEq>(
     write(&document, &mut written);
     assert_eq!(parse(&written).as_ref(), Ok(&document));
     Some(document)
+}
+
+/// The bytes as a feature list, kept owned: it reads as the borrowed one.
+fn owned_features(bytes: &[u8]) {
+    let owned = Features::parse(bytes);
+    let borrowed = features::parse_list(bytes);
+    assert_eq!(
+        owned
+            .as_ref()
+            .map(|owned| owned.iter().collect::<Vec<_>>())
+            .map_err(|error| *error),
+        borrowed
+    );
+    let (Ok(owned), Ok(borrowed)) = (owned, borrowed) else {
+        return;
+    };
+    for feature in &borrowed {
+        assert_eq!(
+            owned.supports(feature.name),
+            features::supports(&borrowed, feature.name)
+        );
+        assert_eq!(
+            owned.value(feature.name),
+            features::value(&borrowed, feature.name)
+        );
+    }
+    assert_eq!(
+        owned.packet_size().is_some(),
+        features::value(&borrowed, "PacketSize").is_some()
+    );
+}
+
+/// The bytes split at each newline as the replies to a `qXfer` read: the
+/// reader keeps exactly the data of the windows it took, within its limit,
+/// and every window before the end adds some.
+fn read_windows(bytes: &[u8]) {
+    const LIMIT: usize = 64;
+    let mut reader = Reader::new("features", "target.xml", 16, LIMIT);
+    let mut expected = Vec::new();
+    let mut before_the_end = 0;
+    for reply in bytes.split(|&byte| byte == b'\n') {
+        if reader.next().is_none() {
+            break;
+        }
+        match reader.feed(reply) {
+            Ok(end) => {
+                let chunk = XferChunk::parse(reply).expect("a window taken reads");
+                assert_eq!(end, !chunk.more);
+                expected.extend_from_slice(&chunk.data);
+                if end {
+                    assert!(reader.next().is_none());
+                    break;
+                }
+                before_the_end += 1;
+            }
+            Err(XferError::Unexpected(_)) => {
+                assert!(Status::parse(reply).is_some());
+                break;
+            }
+            Err(XferError::Malformed(error)) => {
+                assert_eq!(XferChunk::parse(reply), Err(error));
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let data = reader.finish();
+    assert!(data.len() <= LIMIT);
+    assert!(before_the_end <= data.len());
+    assert_eq!(data, expected);
+}
+
+/// The bytes split at each newline as the replies to `qfThreadInfo` and
+/// `qsThreadInfo`: the lister keeps the threads of the parts it took, as
+/// [`ThreadList`] reads them, and takes no more parts than it allows.
+fn list_threads(bytes: &[u8]) {
+    const PARTS: usize = 4;
+    let mut lister = ThreadLister::new(PARTS);
+    let mut expected = Vec::new();
+    let mut parts = 0;
+    for reply in bytes.split(|&byte| byte == b'\n') {
+        if lister.next().is_none() {
+            break;
+        }
+        let result = lister.feed(reply);
+        let part = ThreadList::parse(reply);
+        match result {
+            Ok(end) => {
+                let part = part.expect("a part taken reads");
+                parts += 1;
+                assert_eq!(end, !part.more);
+                expected.extend(part.threads);
+                if end {
+                    assert!(lister.next().is_none());
+                    break;
+                }
+            }
+            Err(XferError::TooLong { limit }) => {
+                assert_eq!(limit, PARTS);
+                parts += 1;
+                expected.extend(part.expect("the last part allowed reads").threads);
+                assert!(lister.next().is_none());
+                break;
+            }
+            Err(XferError::Unexpected(_)) => {
+                assert!(Status::parse(reply).is_some());
+                break;
+            }
+            Err(XferError::Malformed(error)) => {
+                assert_eq!(part, Err(error));
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(parts <= PARTS);
+    assert_eq!(lister.finish(), expected);
+}
+
+/// The bytes split at each NUL as the documents a loader asks for, in
+/// order: it takes no more bytes than its caps, ends whole or refused,
+/// and a whole description lays out every register.
+fn load_description(bytes: &[u8]) {
+    let caps = Caps {
+        depth: 3,
+        total_bytes: 4096,
+    };
+    let mut loader = Loader::new(caps);
+    let mut documents = bytes.split(|&byte| byte == 0);
+    let mut fed = 0;
+    while let Some((annex, left)) = loader.next() {
+        assert_eq!(left, caps.total_bytes - fed);
+        let Some(document) = documents.next() else {
+            return;
+        };
+        let annex = annex.to_owned();
+        match loader.feed(&annex, document) {
+            Ok(whole) => {
+                fed += document.len();
+                assert_eq!(whole, loader.next().is_none());
+            }
+            Err(_) => {
+                assert!(loader.next().is_none());
+                assert!(loader.finish().is_none());
+                return;
+            }
+        }
+    }
+    let description = loader.finish().expect("whole once nothing is left to read");
+    let layout = Layout::of(&description).expect("every include in place");
+    let registers = description.registers().expect("every include in place");
+    assert_eq!(layout.registers.len(), registers.len());
+    for register in &layout.registers {
+        assert!(layout.by_number(register.number).is_some());
+        assert!(register.offset.saturating_add(register.size) <= layout.g_len());
+    }
 }

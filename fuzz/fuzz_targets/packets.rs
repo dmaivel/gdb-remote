@@ -1,7 +1,9 @@
 //! Every packet parser on arbitrary bodies, as a peer may send them: what
 //! reads is written back and reads as itself. And a server's `qXfer`
 //! window over the rest of a body, at the offset and length its first two
-//! bytes give: the object's bytes from there, as many as fit escaped.
+//! bytes give: the object's bytes from there, as many as fit escaped. And
+//! a body checked against each request's expectation: what it gives back
+//! is the body, nothing, or the status it is.
 
 #![no_main]
 
@@ -9,8 +11,9 @@ use gdb_remote::Request;
 use gdb_remote::features;
 use gdb_remote::lldb::{KeyValues, MemoryRegion};
 use gdb_remote::reply::{
-    BinaryUpload, FileReply, FileStat, Offsets, ResumeActions, Status, ThreadList, XferChunk,
-    parse_binary_memory, parse_current_thread, write_binary_memory, write_current_thread,
+    BinaryUpload, Expect, FileReply, FileStat, Offsets, ResumeActions, Status, ThreadList,
+    Unexpected, XferChunk, parse_binary_memory, parse_current_thread, write_binary_memory,
+    write_current_thread,
 };
 use gdb_remote::stop::StopReply;
 use libfuzzer_sys::fuzz_target;
@@ -19,12 +22,25 @@ fuzz_target!(|body: &[u8]| {
     let mut out = Vec::new();
     if let Ok(request) = Request::parse(body) {
         request.write(&mut out);
-        assert_eq!(Request::parse(&out), Ok(request));
+        let again = Request::parse(&out);
+        assert_eq!(again.as_ref().map(Request::expects), Ok(request.expects()));
+        assert_eq!(again, Ok(request));
     }
     out.clear();
     if let Ok(reply) = StopReply::parse(body) {
+        assert!(reply.is_stop() || !reply.is_end());
+        assert!(reply.thread().is_none() || reply.is_stop());
         reply.write(&mut out);
         assert_eq!(StopReply::parse(&out), Ok(reply));
+    }
+    let status = Status::parse(body);
+    for expect in [Expect::Ok, Expect::Data, Expect::Stop, Expect::Nothing] {
+        match expect.check(body) {
+            Ok(data) if status.is_some() => assert!(data.is_empty()),
+            Ok(data) => assert_eq!(data, body),
+            Err(Unexpected::Data(data)) => assert!(data == body && status.is_none()),
+            Err(_) => assert!(status.is_some()),
+        }
     }
     out.clear();
     if let Some(status) = Status::parse(body) {
@@ -63,6 +79,7 @@ fuzz_target!(|body: &[u8]| {
     }
     out.clear();
     if let Ok(reply) = FileReply::parse(body) {
+        assert_eq!(reply.result().is_ok(), reply.result >= 0);
         reply.write(&mut out);
         assert_eq!(FileReply::parse(&out), Ok(reply));
     }

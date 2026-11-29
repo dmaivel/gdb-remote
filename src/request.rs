@@ -7,10 +7,12 @@ use alloc::vec::Vec;
 
 use crate::features::{self, Feature};
 use crate::frame::{escape, unescape};
+use crate::reply::Expect;
 use crate::thread::{Id, ThreadId};
 use crate::{Malformed, hex, rsplit_once, split_once, text};
 
 /// A request.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
     /// `qSupported`, with the client's features.
@@ -85,6 +87,26 @@ pub enum Request<'a> {
     Continue(Option<u64>),
     /// `s`: step one instruction, at an address if given.
     Step(Option<u64>),
+    /// `C`: continue with a signal, at an address if given.
+    ContinueSignal {
+        /// The signal the program is given, by GDB's number
+        /// ([`signal`](crate::signal)).
+        signal: u8,
+        /// Where to continue.
+        address: Option<u64>,
+    },
+    /// `S`: step one instruction with a signal, at an address if given.
+    StepSignal {
+        /// The signal the program is given, by GDB's number.
+        signal: u8,
+        /// Where to step.
+        address: Option<u64>,
+    },
+    /// `bc`: continue backwards, on a target that records or replays its
+    /// execution.
+    ReverseContinue,
+    /// `bs`: step one instruction backwards.
+    ReverseStep,
     /// `H`: the thread later requests of a kind apply to.
     SetThread {
         /// Which requests.
@@ -150,6 +172,7 @@ pub enum Request<'a> {
 }
 
 /// Which requests an `H` request sets the thread of.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadOp {
     /// `g`: registers and memory.
@@ -159,6 +182,7 @@ pub enum ThreadOp {
 }
 
 /// What a `Z` or `z` request sets or removes.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakpointType {
     /// `0`: a software breakpoint.
@@ -188,6 +212,7 @@ pub struct Breakpoint<'a> {
 }
 
 /// A `vCont` action.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// `c`: continue.
@@ -210,6 +235,7 @@ pub enum Action {
 }
 
 /// The letter of a `vCont` action, as `vCont?` lists them.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     /// `c`.
@@ -320,6 +346,8 @@ impl<'a> Request<'a> {
             b"g" => Self::ReadRegisters,
             b"c" => Self::Continue(None),
             b"s" => Self::Step(None),
+            b"bc" => Self::ReverseContinue,
+            b"bs" => Self::ReverseStep,
             b"D" => Self::Detach(None),
             b"k" => Self::Kill,
             b"qC" => Self::CurrentThread,
@@ -406,6 +434,14 @@ impl<'a> Request<'a> {
             b'T' => Self::ThreadAlive(ThreadId::parse(rest)?),
             b'c' => Self::Continue(Some(hex::read_number(rest)?)),
             b's' => Self::Step(Some(hex::read_number(rest)?)),
+            b'C' => {
+                let (signal, address) = signal_resume(rest)?;
+                Self::ContinueSignal { signal, address }
+            }
+            b'S' => {
+                let (signal, address) = signal_resume(rest)?;
+                Self::StepSignal { signal, address }
+            }
             b'D' => {
                 let process = rest.strip_prefix(b";").ok_or(Malformed("D request"))?;
                 Self::Detach(Some(Id::parse(process)?))
@@ -491,14 +527,8 @@ impl<'a> Request<'a> {
             Self::DisableRandomization(on) => write_flag(out, b"QDisableRandomization:", *on),
             Self::HaltReason => out.push(b'?'),
             Self::ReadRegisters => out.push(b'g'),
-            Self::WriteRegisters(value) => {
-                out.push(b'G');
-                hex::write_bytes(out, value);
-            }
-            Self::ReadRegister(number) => {
-                out.push(b'p');
-                hex::write_number(out, *number);
-            }
+            Self::WriteRegisters(value) => write_hex(out, b"G", value),
+            Self::ReadRegister(number) => write_numbered(out, b"p", *number),
             Self::WriteRegister { number, value } => {
                 out.push(b'P');
                 hex::write_number(out, *number);
@@ -543,6 +573,14 @@ impl<'a> Request<'a> {
             }
             Self::Continue(address) => write_resume(out, b'c', *address),
             Self::Step(address) => write_resume(out, b's', *address),
+            Self::ContinueSignal { signal, address } => {
+                write_signal_resume(out, b'C', *signal, *address);
+            }
+            Self::StepSignal { signal, address } => {
+                write_signal_resume(out, b'S', *signal, *address);
+            }
+            Self::ReverseContinue => out.extend_from_slice(b"bc"),
+            Self::ReverseStep => out.extend_from_slice(b"bs"),
             Self::SetThread { op, thread } => {
                 out.push(b'H');
                 out.push(match op {
@@ -556,10 +594,7 @@ impl<'a> Request<'a> {
             Self::CurrentThread => out.extend_from_slice(b"qC"),
             Self::ThreadAlive(thread) => write_thread(out, b"T", thread),
             Self::XferRead(read) => read.write(out),
-            Self::Monitor(command) => {
-                out.extend_from_slice(b"qRcmd,");
-                hex::write_bytes(out, command);
-            }
+            Self::Monitor(command) => write_hex(out, b"qRcmd,", command),
             Self::Offsets => out.extend_from_slice(b"qOffsets"),
             Self::Attached(process) => write_process(out, b"qAttached", b':', *process),
             Self::Detach(process) => write_process(out, b"D", b';', *process),
@@ -578,6 +613,101 @@ impl<'a> Request<'a> {
             Self::File(file) => file.write(out),
             Self::Unknown(body) => out.extend_from_slice(body),
         }
+    }
+
+    /// What the reply to the request is, by GDB's manual; a client waits
+    /// for it and checks it with [`Expect::check`].
+    ///
+    /// - [`Expect::Ok`]: the requests that set something (`G`, `P`, `M`,
+    ///   `X`, `Z`, `z`, `H`, `T`, `D`, `!`, `vKill` and the `Q` requests),
+    ///   and `qRcmd` after its console output. A server may answer `qRcmd`
+    ///   with the command's output in hexadecimal instead of `OK`, which
+    ///   the check gives as [`Unexpected::Data`](crate::reply::Unexpected::Data).
+    /// - [`Expect::Data`]: the requests that read something, LLDB's
+    ///   included, and a request the crate does not know. In LLDB's way,
+    ///   `x` answers a read of nothing with `OK`, which the check gives as
+    ///   [`Unexpected::Ok`](crate::reply::Unexpected::Ok).
+    /// - [`Expect::Stop`]: `?`, `vAttach`, `vRun` (unknown to the crate)
+    ///   and `qThreadStopInfo`; the resumes (`c`, `s`, `C`, `S`, `bc`,
+    ///   `bs`, `vCont`) once the target stops, in all-stop mode.
+    /// - [`Expect::Nothing`]: `k`, which a server need not answer, and
+    ///   `vMustReplyEmpty`, which it answers with the empty reply.
+    pub fn expects(&self) -> Expect {
+        match self {
+            Self::Unknown(body) if body.starts_with(b"vRun;") => Expect::Stop,
+            Self::StartNoAckMode
+            | Self::PassSignals(_)
+            | Self::ProgramSignals(_)
+            | Self::DisableRandomization(_)
+            | Self::WriteRegisters(_)
+            | Self::WriteRegister { .. }
+            | Self::WriteMemory { .. }
+            | Self::WriteMemoryBinary { .. }
+            | Self::InsertBreakpoint(_)
+            | Self::RemoveBreakpoint(_)
+            | Self::SetThread { .. }
+            | Self::ThreadAlive(_)
+            | Self::Monitor(_)
+            | Self::Detach(_)
+            | Self::ExtendedMode
+            | Self::KillProcess(_) => Expect::Ok,
+            Self::Supported(_)
+            | Self::ReadRegisters
+            | Self::ReadRegister(_)
+            | Self::ReadMemory { .. }
+            | Self::ReadMemoryBinary { .. }
+            | Self::SupportedActions
+            | Self::FirstThreads
+            | Self::NextThreads
+            | Self::CurrentThread
+            | Self::XferRead(_)
+            | Self::Offsets
+            | Self::Attached(_)
+            | Self::TibAddress(_)
+            | Self::HostInfo
+            | Self::ProcessInfo
+            | Self::MemoryRegionInfo(_)
+            | Self::WatchpointSupportInfo
+            | Self::File(_)
+            | Self::Unknown(_) => Expect::Data,
+            Self::HaltReason
+            | Self::Resume(_)
+            | Self::Continue(_)
+            | Self::Step(_)
+            | Self::ContinueSignal { .. }
+            | Self::StepSignal { .. }
+            | Self::ReverseContinue
+            | Self::ReverseStep
+            | Self::Attach(_)
+            | Self::ThreadStopInfo(_) => Expect::Stop,
+            Self::Kill | Self::MustReplyEmpty => Expect::Nothing,
+        }
+    }
+
+    /// Whether a console output packet (`O`) the server sends before the
+    /// reply is output ([`StopReply::Output`](crate::stop::StopReply::Output)).
+    /// Not for `x`, whose reply in LLDB's way is the bytes alone and may
+    /// begin with `O`.
+    pub fn takes_output(&self) -> bool {
+        !matches!(self, Self::ReadMemoryBinary { .. })
+    }
+
+    /// Whether the request resumes the target (`c`, `s`, `C`, `S`, `bc`,
+    /// `bs`, `vCont`): no reply comes until the target stops, and a client
+    /// sends nothing but the interrupt byte meanwhile. [`Expect::Stop`]
+    /// also covers requests answered at once with a stop reply (`?`,
+    /// `vAttach`), which do not resume it.
+    pub fn resumes(&self) -> bool {
+        matches!(
+            self,
+            Self::Continue(_)
+                | Self::Step(_)
+                | Self::Resume(_)
+                | Self::ContinueSignal { .. }
+                | Self::StepSignal { .. }
+                | Self::ReverseContinue
+                | Self::ReverseStep
+        )
     }
 }
 
@@ -653,6 +783,25 @@ fn write_range(out: &mut Vec<u8>, address: u64, length: u64) {
 fn write_resume(out: &mut Vec<u8>, letter: u8, address: Option<u64>) {
     out.push(letter);
     if let Some(address) = address {
+        hex::write_number(out, address);
+    }
+}
+
+/// `sig[;addr]`, after `C` or `S`: the signal in two digits, and the
+/// address if given.
+fn signal_resume(text: &[u8]) -> Result<(u8, Option<u64>), Malformed> {
+    let (signal, address) = match split_once(text, b';') {
+        Some((signal, address)) => (signal, Some(hex::read_number(address)?)),
+        None => (text, None),
+    };
+    Ok((hex::read_byte(signal)?, address))
+}
+
+fn write_signal_resume(out: &mut Vec<u8>, letter: u8, signal: u8, address: Option<u64>) {
+    out.push(letter);
+    hex::write_byte(out, signal);
+    if let Some(address) = address {
+        out.push(b';');
         hex::write_number(out, address);
     }
 }
@@ -788,6 +937,7 @@ impl<'a> XferRead<'a> {
 /// A `vFile` request: a file operation on the server's side. Paths are
 /// bytes, as the protocol sends them; the reply is a
 /// [`FileReply`](crate::reply::FileReply).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileRequest {
     /// `open`: a file, with the protocol's open flags and mode bits.
@@ -959,10 +1109,10 @@ impl FileRequest {
                 out.extend_from_slice(b"fstat:");
                 hex::write_number(out, *fd);
             }
-            Self::Stat { path } => write_path(out, b"stat:", path),
-            Self::Lstat { path } => write_path(out, b"lstat:", path),
-            Self::Unlink { path } => write_path(out, b"unlink:", path),
-            Self::Readlink { path } => write_path(out, b"readlink:", path),
+            Self::Stat { path } => write_hex(out, b"stat:", path),
+            Self::Lstat { path } => write_hex(out, b"lstat:", path),
+            Self::Unlink { path } => write_hex(out, b"unlink:", path),
+            Self::Readlink { path } => write_hex(out, b"readlink:", path),
             Self::Setfs { pid } => {
                 out.extend_from_slice(b"setfs:");
                 hex::write_number(out, *pid);
@@ -971,14 +1121,17 @@ impl FileRequest {
     }
 }
 
-fn write_path(out: &mut Vec<u8>, operation: &[u8], path: &[u8]) {
-    out.extend_from_slice(operation);
-    hex::write_bytes(out, path);
+/// `name` and `bytes` in hexadecimal.
+fn write_hex(out: &mut Vec<u8>, name: &[u8], bytes: &[u8]) {
+    out.extend_from_slice(name);
+    hex::write_bytes(out, bytes);
 }
 
 /// The flags of a `vFile` `open`: the protocol's own, whatever the host's
-/// are. Read-only is none of them (0).
+/// are. Read-only is none of the others ([`O_RDONLY`](open_flags::O_RDONLY)).
 pub mod open_flags {
+    /// Read only: no flag.
+    pub const O_RDONLY: u64 = 0;
     /// Write only.
     pub const O_WRONLY: u64 = 0x1;
     /// Read and write.
@@ -1046,6 +1199,12 @@ mod tests {
             b"c",
             b"c4010a0",
             b"s",
+            b"C05",
+            b"C1e;401000",
+            b"S0b",
+            b"S05;10",
+            b"bc",
+            b"bs",
             b"Hgp1.2",
             b"Hc-1",
             b"qfThreadInfo",
@@ -1154,6 +1313,116 @@ mod tests {
     }
 
     #[test]
+    fn resumes_with_a_signal_read_its_two_digits_and_the_address() {
+        assert_eq!(
+            Request::parse(b"C1E;401000"),
+            Ok(Request::ContinueSignal {
+                signal: 0x1e,
+                address: Some(0x40_1000)
+            })
+        );
+        assert_eq!(
+            Request::parse(b"S0b"),
+            Ok(Request::StepSignal {
+                signal: 0xb,
+                address: None
+            })
+        );
+        assert_eq!(Request::parse(b"bc"), Ok(Request::ReverseContinue));
+        assert_eq!(Request::parse(b"bs"), Ok(Request::ReverseStep));
+        let signalled = Request::StepSignal {
+            signal: 2,
+            address: Some(0),
+        };
+        assert_eq!(written(&signalled), b"S02;0");
+        assert_eq!(Request::parse(&written(&signalled)), Ok(signalled));
+    }
+
+    #[test]
+    fn every_request_expects_the_reply_the_manual_gives() {
+        let groups: [(Expect, &[&[u8]]); 4] = [
+            (
+                Expect::Ok,
+                &[
+                    b"QStartNoAckMode",
+                    b"QPassSignals:0e",
+                    b"QProgramSignals:",
+                    b"QDisableRandomization:1",
+                    b"G00ff",
+                    b"P1f=efbeadde",
+                    b"M1000,2:dead",
+                    b"X1000,0:",
+                    b"Z0,401000,1",
+                    b"z2,7ffe0000,8",
+                    b"Hgp1.2",
+                    b"T1",
+                    b"qRcmd,6c6d",
+                    b"D",
+                    b"D;1a",
+                    b"!",
+                    b"vKill;4d2",
+                ],
+            ),
+            (
+                Expect::Data,
+                &[
+                    b"qSupported:swbreak+",
+                    b"g",
+                    b"p1f",
+                    b"m4015bc,2",
+                    b"x401000,200",
+                    b"vCont?",
+                    b"qfThreadInfo",
+                    b"qsThreadInfo",
+                    b"qC",
+                    b"qXfer:features:read:target.xml:0,ffb",
+                    b"qOffsets",
+                    b"qAttached:5",
+                    b"qGetTIBAddr:p1.2",
+                    b"vFile:close:5",
+                    b"qHostInfo",
+                    b"qProcessInfo",
+                    b"qMemoryRegionInfo:1000",
+                    b"qWatchpointSupportInfo:",
+                    b"qTStatus",
+                ],
+            ),
+            (
+                Expect::Stop,
+                &[
+                    b"?",
+                    b"c",
+                    b"s4010a0",
+                    b"C05",
+                    b"S05;10",
+                    b"bc",
+                    b"bs",
+                    b"vCont;s:p1.2;c",
+                    b"vAttach;4d2",
+                    b"vRun;2f62696e2f7368",
+                    b"qThreadStopInfo2",
+                ],
+            ),
+            (Expect::Nothing, &[b"k", b"vMustReplyEmpty"]),
+        ];
+        for (expect, bodies) in groups {
+            for body in bodies {
+                assert_eq!(Request::parse(body).unwrap().expects(), expect, "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_x_leaves_console_output_to_its_reply() {
+        for body in [&b"x0,0"[..], b"x0x1000,0x200"] {
+            assert!(!Request::parse(body).unwrap().takes_output(), "{body:?}");
+        }
+        for body in [&b"m0,1"[..], b"qRcmd,6c6d", b"c", b"qTStatus"] {
+            assert!(Request::parse(body).unwrap().takes_output(), "{body:?}");
+        }
+    }
+
+    #[test]
     fn known_requests_with_bad_fields_are_malformed() {
         for body in [
             &b"m10"[..],
@@ -1182,6 +1451,15 @@ mod tests {
             b"qThreadStopInfo",
             b"qThreadStopInfop1.2",
             b"qMemoryRegionInfo:",
+            b"C",
+            b"C5",
+            b"C123",
+            b"Czz",
+            b"C05;",
+            b"C05;zz",
+            b"S",
+            b"S5;10",
+            b"S05;1;2",
         ] {
             assert!(Request::parse(body).is_err(), "{body:?}");
         }
@@ -1199,6 +1477,8 @@ mod tests {
             b"!!",
             b"vAttach",
             b"qMemoryRegionInfo",
+            b"b",
+            b"bcc",
         ] {
             assert_eq!(Request::parse(body), Ok(Request::Unknown(body)));
         }

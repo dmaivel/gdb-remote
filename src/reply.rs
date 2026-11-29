@@ -1,6 +1,8 @@
 //! Replies: what a server answers, written by a server and read by a
 //! client after the request it sent. A client checks a reply with
-//! [`Status::parse`] first; what is not a status is the request's data,
+//! [`Expect::check`], by what the request expects
+//! ([`Request::expects`](crate::Request::expects)), or with
+//! [`Status::parse`]; what is not a status is the request's data,
 //! which the parser of that request reads: [`crate::hex`] for registers
 //! and memory, [`parse_binary_memory`], [`XferChunk`], [`ThreadList`],
 //! [`parse_current_thread`], [`Offsets`], [`ResumeActions`],
@@ -8,14 +10,17 @@
 //! replies.
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::features::{self, Feature};
 use crate::frame::{ESCAPE, escape, needs_escape, unescape};
 use crate::request::{Action, ActionKind};
 use crate::thread::ThreadId;
-use crate::{Malformed, hex, split_once};
+use crate::xfer::XferError;
+use crate::{Malformed, Request, hex, split_once};
 
 /// A reply that is not the request's data.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status<'a> {
     /// `OK`.
@@ -27,6 +32,7 @@ pub enum Status<'a> {
 }
 
 /// What an error says.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode<'a> {
     /// `E` and two hexadecimal digits.
@@ -67,6 +73,108 @@ impl<'a> Status<'a> {
     }
 }
 
+/// What a reply is, by the request it answers
+/// ([`Request::expects`](crate::Request::expects)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expect {
+    /// `OK`.
+    Ok,
+    /// The request's data.
+    Data,
+    /// A stop reply.
+    Stop,
+    /// No reply, or the empty one.
+    Nothing,
+}
+
+impl Expect {
+    /// `body` checked against what the request expects: the data or the
+    /// stop reply, or nothing (`&[]`) for `OK` and for the empty reply
+    /// [`Expect::Nothing`] allows. A body that reads as a status is one,
+    /// by GDB's rule ([`Status::parse`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Unexpected`]: an error, the empty reply to a request the server
+    /// does not know, `OK` where data or a stop reply belonged, or data
+    /// where `OK` or nothing did.
+    pub fn check(self, body: &[u8]) -> Result<&[u8], Unexpected<'_>> {
+        match (self, Status::parse(body)) {
+            (_, Some(Status::Error(code))) => Err(Unexpected::Error(code)),
+            (Self::Nothing, Some(Status::Unsupported)) | (Self::Ok, Some(Status::Ok)) => Ok(&[]),
+            (Self::Ok | Self::Data | Self::Stop, Some(Status::Unsupported)) => {
+                Err(Unexpected::Unsupported)
+            }
+            (Self::Data | Self::Stop | Self::Nothing, Some(Status::Ok)) => Err(Unexpected::Ok),
+            (Self::Data | Self::Stop, None) => Ok(body),
+            (Self::Ok | Self::Nothing, None) => Err(Unexpected::Data(body)),
+        }
+    }
+}
+
+/// A reply that is not what its request expects ([`Expect::check`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unexpected<'a> {
+    /// An error.
+    Error(ErrorCode<'a>),
+    /// The empty reply: the server does not know the request.
+    Unsupported,
+    /// `OK` where data or a stop reply belonged.
+    Ok,
+    /// Data where `OK` or nothing belonged: the body.
+    Data(&'a [u8]),
+}
+
+impl fmt::Display for Unexpected<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error(ErrorCode::Number(number)) => write!(f, "error E{number:02x}"),
+            Self::Error(ErrorCode::Text(text)) => {
+                f.write_str("error E.")?;
+                for chunk in text.utf8_chunks() {
+                    f.write_str(chunk.valid())?;
+                    if !chunk.invalid().is_empty() {
+                        f.write_str("\u{fffd}")?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Unsupported => f.write_str("the empty reply: not supported"),
+            Self::Ok => f.write_str("`OK` where data belonged"),
+            Self::Data(_) => f.write_str("data where `OK` belonged"),
+        }
+    }
+}
+
+impl core::error::Error for Unexpected<'_> {}
+
+/// Whether a server knows a request (`p`, `P`, `x`, `X`, `vFile`...),
+/// learnt from its replies: the empty reply says it does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Probe {
+    /// No reply yet.
+    #[default]
+    Unknown,
+    /// A reply other than the empty one, an error included.
+    Yes,
+    /// The empty reply.
+    No,
+}
+
+impl Probe {
+    /// Takes `reply`, a reply to the request, and returns what it says.
+    #[must_use]
+    pub fn note(&mut self, reply: &[u8]) -> Self {
+        *self = if reply.is_empty() {
+            Self::No
+        } else {
+            Self::Yes
+        };
+        *self
+    }
+}
+
 /// A part of a `qXfer` read: its data, and whether more follows (`m`) or
 /// this is the end (`l`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,14 +193,31 @@ impl XferChunk {
     /// [`Malformed`] if it starts with neither, or its data ends with an
     /// escape.
     pub fn parse(body: &[u8]) -> Result<Self, Malformed> {
+        let mut data = Vec::new();
+        let more = Self::parse_into(body, &mut data)?;
+        Ok(Self { more, data })
+    }
+
+    /// `m` or `l` and binary data, the data appended to `out` with its
+    /// escapes removed; whether more follows. A reader of a whole object
+    /// gathers its windows this way into one buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed`] if it starts with neither, or its data ends with an
+    /// escape; `out` is then as it was.
+    pub fn parse_into(body: &[u8], out: &mut Vec<u8>) -> Result<bool, Malformed> {
         let (more, escaped) = match body.split_first() {
             Some((b'm', escaped)) => (true, escaped),
             Some((b'l', escaped)) => (false, escaped),
             _ => return Err(Malformed("qXfer reply")),
         };
-        let mut data = Vec::new();
-        unescape(&mut data, escaped).map_err(|_| Malformed("qXfer reply"))?;
-        Ok(Self { more, data })
+        let before = out.len();
+        unescape(out, escaped).map_err(|_| {
+            out.truncate(before);
+            Malformed("qXfer reply")
+        })?;
+        Ok(more)
     }
 
     /// Appends `m` or `l` and the data, escaped.
@@ -190,6 +315,7 @@ pub fn write_current_thread(out: &mut Vec<u8>, thread: &ThreadId) {
 
 /// Where the program was loaded, from a `qOffsets` reply: what to add to
 /// its sections' or segments' addresses.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offsets {
     /// `Text=x;Data=y[;Bss=z]`.
@@ -282,7 +408,12 @@ impl ResumeActions {
 
     /// Whether the server supports `action`.
     pub fn supports(self, action: Action) -> bool {
-        self.0 & bit(action.kind()) != 0
+        self.contains(action.kind())
+    }
+
+    /// Whether the server supports actions of `kind`.
+    pub fn contains(self, kind: ActionKind) -> bool {
+        self.0 & bit(kind) != 0
     }
 
     /// A `vCont?` reply.
@@ -338,6 +469,7 @@ fn bit(kind: ActionKind) -> u8 {
 
 /// How a server answers `x`, the binary memory read: GDB's way (`b` and
 /// the data) or LLDB's, which came first (the data alone, `OK` for none).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryUpload {
     /// `b` and the data. GDB reads memory with `x` only from a server
@@ -425,6 +557,39 @@ pub struct FileReply {
 }
 
 impl FileReply {
+    /// The reply of an operation that succeeded with `result`.
+    pub fn success(result: i64) -> Self {
+        Self {
+            result,
+            errno: None,
+            attachment: None,
+        }
+    }
+
+    /// The reply of an operation that failed with the protocol's `errno`
+    /// ([`errno`]): -1 and the number.
+    pub fn failure(errno: u64) -> Self {
+        Self {
+            result: -1,
+            errno: Some(errno),
+            attachment: None,
+        }
+    }
+
+    /// The result, if not negative.
+    ///
+    /// # Errors
+    ///
+    /// The error number of a negative result: the reply's, else
+    /// [`errno::EUNKNOWN`].
+    pub fn result(&self) -> Result<i64, u64> {
+        if self.result < 0 {
+            Err(self.errno.unwrap_or(errno::EUNKNOWN))
+        } else {
+            Ok(self.result)
+        }
+    }
+
     /// `F result[,errno][;attachment]`.
     ///
     /// # Errors
@@ -637,8 +802,126 @@ impl FileStat {
     }
 }
 
+/// The most bytes of data a packet carries in hexadecimal after at most
+/// one letter (an `m` reply, `O` console output) so that its body stays
+/// within `packet_size` bytes, a server's `PacketSize`: two digits a
+/// byte, so `(packet_size - 1) / 2`. Zero when not one byte fits.
+pub fn hex_capacity(packet_size: usize) -> usize {
+    packet_size.saturating_sub(1) / 2
+}
+
+/// The most bytes of binary data a packet carries after `header` bytes
+/// so that its body stays within `packet_size` bytes, a server's
+/// `PacketSize`, even if every byte is escaped:
+/// `(packet_size - header) / 2`. Zero when not one byte fits.
+///
+/// The header of an `x` reply is `b` in GDB's way (1 byte) and nothing in
+/// LLDB's; that of a `vFile:pread` reply is `F`, the count in hexadecimal
+/// and `;`, at most 18 bytes. The same bound holds for hexadecimal data
+/// after a header, two digits a byte (an `M` request after its address
+/// and length).
+pub fn binary_capacity(packet_size: usize, header: usize) -> usize {
+    packet_size.saturating_sub(header) / 2
+}
+
+/// The thread list read part by part: `qfThreadInfo` for the first part,
+/// `qsThreadInfo` for each next, until a part ends it (`l`). A server
+/// that never ends it is stopped after the most parts the caller allows.
+#[derive(Clone, Debug)]
+pub struct ThreadLister {
+    parts: usize,
+    max_parts: usize,
+    threads: Vec<ThreadId>,
+    done: bool,
+}
+
+impl ThreadLister {
+    /// A listing of at most `max_parts` parts.
+    pub fn new(max_parts: usize) -> Self {
+        Self {
+            parts: 0,
+            max_parts,
+            threads: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// The request for the next part: `qfThreadInfo`, then
+    /// `qsThreadInfo`. `None` once the list ended, or `max_parts` parts
+    /// were asked for.
+    pub fn next(&self) -> Option<Request<'static>> {
+        if self.done || self.parts >= self.max_parts {
+            return None;
+        }
+        Some(if self.parts == 0 {
+            Request::FirstThreads
+        } else {
+            Request::NextThreads
+        })
+    }
+
+    /// Takes the reply to the request [`Self::next`] gave; whether the
+    /// list ended. A reply after the end changes nothing. An error ends
+    /// the listing.
+    ///
+    /// # Errors
+    ///
+    /// [`XferError::Unexpected`] for a status: an error, `OK`, or the
+    /// empty reply (the server does not list threads this way);
+    /// [`XferError::Malformed`] if the part does not read;
+    /// [`XferError::TooLong`] with `max_parts` if the last part allowed
+    /// says more follows.
+    pub fn feed<'a>(&mut self, reply: &'a [u8]) -> Result<bool, XferError<'a>> {
+        if self.done {
+            return Ok(true);
+        }
+        self.parts = self.parts.saturating_add(1);
+        let body = Expect::Data.check(reply).map_err(XferError::Unexpected)?;
+        let more = thread_list_into(body, &mut self.threads).map_err(XferError::Malformed)?;
+        if !more {
+            self.done = true;
+            return Ok(true);
+        }
+        if self.parts >= self.max_parts {
+            return Err(XferError::TooLong {
+                limit: self.max_parts,
+            });
+        }
+        Ok(false)
+    }
+
+    /// The threads listed, in order.
+    pub fn finish(self) -> Vec<ThreadId> {
+        self.threads
+    }
+}
+
+/// A part of the thread list as [`ThreadList::parse`] reads it, its
+/// threads appended to `out`; whether more follows. On an error `out` is
+/// as it was.
+fn thread_list_into(body: &[u8], out: &mut Vec<ThreadId>) -> Result<bool, Malformed> {
+    match body.split_first() {
+        Some((b'l', [])) => Ok(false),
+        Some((b'm', ids)) if !ids.is_empty() => {
+            let before = out.len();
+            for id in ids.split(|&byte| byte == b',') {
+                match ThreadId::parse(id) {
+                    Ok(id) => out.push(id),
+                    Err(error) => {
+                        out.truncate(before);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(Malformed("thread list")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::format;
     use alloc::vec::Vec;
     use core::num::NonZeroU64;
 
@@ -664,6 +947,59 @@ mod tests {
         let mut out = Vec::new();
         Status::Error(ErrorCode::Number(1)).write(&mut out);
         assert_eq!(out, b"E01");
+    }
+
+    #[test]
+    fn checks_give_what_each_expectation_accepts() {
+        let expects = [Expect::Ok, Expect::Data, Expect::Stop, Expect::Nothing];
+        let checked = |body: &'static [u8]| expects.map(|expect| expect.check(body));
+        let error = Err(Unexpected::Error(ErrorCode::Number(1)));
+        assert_eq!(checked(b"E01"), [error; 4]);
+        assert_eq!(
+            checked(b"E.busy")[1],
+            Err(Unexpected::Error(ErrorCode::Text(b"busy")))
+        );
+        assert_eq!(
+            checked(b"OK"),
+            [
+                Ok(&b""[..]),
+                Err(Unexpected::Ok),
+                Err(Unexpected::Ok),
+                Err(Unexpected::Ok)
+            ]
+        );
+        assert_eq!(
+            checked(b""),
+            [
+                Err(Unexpected::Unsupported),
+                Err(Unexpected::Unsupported),
+                Err(Unexpected::Unsupported),
+                Ok(&b""[..])
+            ]
+        );
+        // Data that looks like an error is data.
+        assert_eq!(
+            checked(b"E01F"),
+            [
+                Err(Unexpected::Data(b"E01F")),
+                Ok(&b"E01F"[..]),
+                Ok(&b"E01F"[..]),
+                Err(Unexpected::Data(b"E01F"))
+            ]
+        );
+        assert_eq!(Expect::Stop.check(b"T05"), Ok(&b"T05"[..]));
+        let text = Unexpected::Error(ErrorCode::Text(b"no \xff"));
+        assert_eq!(format!("{text}"), "error E.no \u{fffd}");
+    }
+
+    #[test]
+    fn a_probe_says_no_after_the_empty_reply_only() {
+        let mut probe = Probe::default();
+        assert_eq!(probe, Probe::Unknown);
+        assert_eq!(probe.note(b"E01"), Probe::Yes);
+        assert_eq!(probe.note(b""), Probe::No);
+        assert_eq!(probe, Probe::No);
+        assert_eq!(probe.note(b"00"), Probe::Yes);
     }
 
     #[test]
@@ -734,6 +1070,8 @@ mod tests {
         assert!(actions.supports(Action::Step));
         assert!(actions.supports(Action::ContinueSignal(9)));
         assert!(!actions.supports(Action::Stop));
+        assert!(actions.contains(ActionKind::StepSignal));
+        assert!(!actions.contains(ActionKind::RangeStep));
         let mut out = Vec::new();
         actions.write(&mut out);
         assert_eq!(out, b"vCont;c;C;s;S");
@@ -811,6 +1149,19 @@ mod tests {
         );
         assert!(FileReply::parse(b"F8000000000000000").is_err());
         assert!(FileReply::parse(b"F").is_err());
+
+        assert_eq!(FileReply::parse(b"F-1,2").unwrap().result(), Err(2));
+        assert_eq!(
+            FileReply::parse(b"F-1").unwrap().result(),
+            Err(errno::EUNKNOWN)
+        );
+        assert_eq!(FileReply::parse(b"F1f;").unwrap().result(), Ok(0x1f));
+        let mut out = Vec::new();
+        FileReply::failure(errno::ENOENT).write(&mut out);
+        assert_eq!(out, b"F-1,2");
+        out.clear();
+        FileReply::success(5).write(&mut out);
+        assert_eq!(out, b"F5");
     }
 
     /// GDB reads `fstat`'s attachment as its own big-endian `struct
@@ -885,5 +1236,95 @@ mod tests {
             }
         }
         assert_eq!(whole, object);
+    }
+
+    #[test]
+    fn a_thread_lister_reads_parts_until_the_end() {
+        let mut lister = ThreadLister::new(4);
+        assert_eq!(lister.next(), Some(Request::FirstThreads));
+        assert_eq!(lister.feed(b"mp1.1,p1.2"), Ok(false));
+        assert_eq!(lister.next(), Some(Request::NextThreads));
+        assert_eq!(lister.feed(b"mp1.3"), Ok(false));
+        assert_eq!(lister.feed(b"l"), Ok(true));
+        assert_eq!(lister.next(), None);
+        assert_eq!(lister.feed(b"mp1.4"), Ok(true));
+        let threads: Vec<ThreadId> = [&b"p1.1"[..], b"p1.2", b"p1.3"]
+            .into_iter()
+            .map(|id| ThreadId::parse(id).unwrap())
+            .collect();
+        assert_eq!(lister.finish(), threads);
+    }
+
+    #[test]
+    fn a_thread_lister_stops_a_list_that_never_ends() {
+        let mut lister = ThreadLister::new(3);
+        assert_eq!(lister.feed(b"m1"), Ok(false));
+        assert_eq!(lister.feed(b"m2"), Ok(false));
+        assert_eq!(lister.next(), Some(Request::NextThreads));
+        assert_eq!(lister.feed(b"m3"), Err(XferError::TooLong { limit: 3 }));
+        assert_eq!(lister.next(), None);
+        // The last part allowed may end the list.
+        let mut lister = ThreadLister::new(1);
+        assert_eq!(lister.feed(b"l"), Ok(true));
+        assert_eq!(lister.finish(), []);
+        assert_eq!(ThreadLister::new(0).next(), None);
+
+        for (reply, error) in [
+            (&b""[..], Unexpected::Unsupported),
+            (b"E01", Unexpected::Error(ErrorCode::Number(1))),
+            (b"OK", Unexpected::Ok),
+        ] {
+            assert_eq!(
+                ThreadLister::new(4).feed(reply),
+                Err(XferError::Unexpected(error))
+            );
+        }
+        // A part that does not read adds none of its threads.
+        let mut lister = ThreadLister::new(4);
+        assert_eq!(lister.feed(b"m1"), Ok(false));
+        for reply in [&b"m"[..], b"m2,zz", b"l1", b"x"] {
+            assert_eq!(
+                lister.feed(reply),
+                Err(XferError::Malformed(ThreadList::parse(reply).unwrap_err()))
+            );
+        }
+        assert_eq!(lister.finish(), [ThreadId::parse(b"1").unwrap()]);
+    }
+
+    #[test]
+    fn capacities_fit_the_packet_size_and_no_more() {
+        for size in [1, 2, 3, 18, 19, 64, 65, 0x4000, 0x4001] {
+            // `O` and hexadecimal, at the capacity and one byte past it.
+            let digits = hex_capacity(size);
+            let mut output = b"O".to_vec();
+            hex::write_bytes(&mut output, &b"\xff".repeat(digits));
+            assert!(output.len() <= size, "{size}");
+            assert!(output.len() + 2 > size, "{size}");
+
+            // `x` in GDB's way, every byte escaped.
+            let binary = binary_capacity(size, 1);
+            let mut memory = Vec::new();
+            write_binary_memory(&mut memory, &b"#".repeat(binary), BinaryUpload::Gdb);
+            assert!(memory.len() <= size, "{size}");
+            assert!(memory.len() + 2 > size, "{size}");
+        }
+
+        // A `vFile:pread` reply of as many bytes as the capacity allows
+        // after its longest header, every byte escaped, fits.
+        let pread = |count: usize| {
+            let mut reply = Vec::new();
+            FileReply {
+                result: i64::try_from(count).unwrap(),
+                errno: None,
+                attachment: Some(b"}".repeat(count)),
+            }
+            .write(&mut reply);
+            reply
+        };
+        for size in [18, 19, 0x4000, 0x4001, 1 << 20] {
+            assert!(pread(binary_capacity(size, 18)).len() <= size, "{size}");
+        }
+        // As many bytes as the packet size does not.
+        assert!(pread(0x4000).len() > 0x4000);
     }
 }

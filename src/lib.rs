@@ -11,24 +11,37 @@
 //!   acknowledgments (`+`, `-`) and the interrupt byte; run-length
 //!   expansion and the escapes of binary data, as GDB's `remote.c` reads
 //!   and writes them.
+//! - [`link`]: one side of a connection, client or server: acknowledgments,
+//!   resends on `-`, damaged packets and no-ack mode, by a [`link::Policy`]
+//!   for what the protocol leaves to each side.
+//! - [`client`]: a client's exchange over a link: one request at a time,
+//!   none while the target runs, console output and the stop that ends a
+//!   run told from a reply.
 //! - [`request`]: what a client sends, parsed for a server
-//!   ([`Request::parse`]) and written by a client ([`Request::write`]).
+//!   ([`Request::parse`]) and written by a client ([`Request::write`]),
+//!   with what each expects in reply ([`Request::expects`]) and whether it
+//!   resumes the target ([`Request::resumes`]).
 //! - [`reply`]: what a server answers: the status of a reply (`OK`, an
-//!   error, or empty for a request it does not know), thread lists, the
-//!   current thread, section offsets, `qXfer` chunks, the `vCont` actions
-//!   it supports, binary memory (`x`, in GDB's and LLDB's ways), and
-//!   `vFile` results.
+//!   error, or empty for a request it does not know), checked against what
+//!   the request expects ([`reply::Expect::check`]); thread lists, read
+//!   part by part ([`reply::ThreadLister`]); the current thread, section
+//!   offsets, `qXfer` chunks, the `vCont` actions it supports, binary
+//!   memory (`x`, in GDB's and LLDB's ways), `vFile` results, and how much
+//!   data a reply of a given packet size carries.
 //! - [`stop`]: stop replies (why the target stopped, or that it exited)
 //!   and console output.
 //! - [`signal`]: signals by GDB's numbers, which every packet carrying one
 //!   uses whatever the target, and their names.
-//! - [`features`]: `qSupported` features, the client's and the server's.
+//! - [`features`]: `qSupported` features, the client's and the server's,
+//!   borrowed or owned ([`features::Features`]).
 //! - [`target`]: target descriptions (`target.xml` and the documents it
-//!   includes): the architecture, the registers numbered, and where each
-//!   sits in a `g` reply.
-//! - [`xfer`]: the other documents `qXfer` reads: the thread list, the
-//!   loaded libraries, the memory map, and data about the operating system
-//!   such as its processes.
+//!   includes, loaded with caps by [`target::Loader`]): the architecture,
+//!   the registers numbered, and where each sits in a `g` reply
+//!   ([`target::Layout`]).
+//! - [`xfer`]: reading any `qXfer` object window by window
+//!   ([`xfer::Reader`]), and the other documents it reads: the thread
+//!   list, the loaded libraries, the memory map, and data about the
+//!   operating system such as its processes.
 //! - [`thread`]: process and thread ids (`p1.2`, `-1`, `0`).
 //! - [`lldb`]: LLDB's extensions a server answers for lldb: what the target
 //!   is (`qHostInfo`, `qProcessInfo`), what memory is where
@@ -38,8 +51,9 @@
 //!
 //! A reply is read by the request it answers: `E01` is an error, but
 //! `e01f` is the bytes a memory read asked for. A client checks a reply
-//! with [`reply::Status::parse`] first, as GDB does, and reads what is not
-//! a status with the parser of the request it sent.
+//! against what its request expects ([`Request::expects`],
+//! [`reply::Expect::check`]), which reads the status first as GDB does,
+//! and reads the data with the parser of the request it sent.
 //!
 //! ```
 //! use gdb_remote::Request;
@@ -68,9 +82,11 @@ extern crate alloc;
 
 use core::fmt;
 
+pub mod client;
 pub mod features;
 pub mod frame;
 pub mod hex;
+pub mod link;
 pub mod lldb;
 pub mod reply;
 pub mod request;

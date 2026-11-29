@@ -9,6 +9,7 @@ use crate::thread::{Id, ThreadId};
 use crate::{Malformed, hex, split_once, text};
 
 /// A stop reply, or console output.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopReply<'a> {
     /// `S` or `T`: a signal stopped the target.
@@ -59,6 +60,7 @@ pub struct Signalled<'a> {
 }
 
 /// What stopped a thread.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reason<'a> {
     /// `watch`: a write watchpoint, at the address written.
@@ -142,6 +144,30 @@ impl<'a> StopReply<'a> {
                 Ok(Self::Output(output))
             }
             _ => Err(Malformed("stop reply")),
+        }
+    }
+
+    /// Whether it is a stop reply, not console output.
+    pub fn is_stop(&self) -> bool {
+        !matches!(self, Self::Output(_))
+    }
+
+    /// Whether it says a process ended: it exited (`W`) or a signal
+    /// terminated it (`X`).
+    pub fn is_end(&self) -> bool {
+        matches!(self, Self::Exited { .. } | Self::Terminated { .. })
+    }
+
+    /// The thread a signal stopped, when the reply names it (`T` with
+    /// `thread`). A thread that exited (`w`) is not one.
+    pub fn thread(&self) -> Option<ThreadId> {
+        match self {
+            Self::Signal(signalled) => signalled.thread,
+            Self::Exited { .. }
+            | Self::Terminated { .. }
+            | Self::ThreadExited { .. }
+            | Self::NoResumed
+            | Self::Output(_) => None,
         }
     }
 
@@ -278,6 +304,27 @@ impl<'a> Signalled<'a> {
 }
 
 impl Reason<'_> {
+    /// The address a watchpoint (`watch`, `rwatch`, `awatch`) gives.
+    pub fn watch_address(&self) -> Option<u64> {
+        match self {
+            Self::Watch(address) | Self::ReadWatch(address) | Self::AccessWatch(address) => {
+                Some(*address)
+            }
+            Self::SoftwareBreak
+            | Self::HardwareBreak
+            | Self::Library
+            | Self::ReplayLog(_)
+            | Self::Exec(_)
+            | Self::Fork(_)
+            | Self::VFork(_)
+            | Self::VForkDone
+            | Self::Clone(_)
+            | Self::Create
+            | Self::SyscallEntry(_)
+            | Self::SyscallReturn(_) => None,
+        }
+    }
+
     /// Appends `name:value`.
     fn write(&self, out: &mut Vec<u8>) {
         let name: &[u8] = match self {
@@ -433,5 +480,40 @@ mod tests {
         ] {
             assert!(StopReply::parse(body).is_err(), "{body:?}");
         }
+    }
+
+    #[test]
+    fn helpers_tell_stops_ends_threads_and_watched_addresses() {
+        let kinds = |body: &[u8]| {
+            let reply = StopReply::parse(body).unwrap();
+            (reply.is_stop(), reply.is_end(), reply.thread())
+        };
+        let thread = ThreadId::parse(b"p1.2").ok();
+        assert_eq!(kinds(b"T05thread:p1.2;"), (true, false, thread));
+        assert_eq!(kinds(b"S05"), (true, false, None));
+        assert_eq!(kinds(b"W00"), (true, true, None));
+        assert_eq!(kinds(b"X09;process:a"), (true, true, None));
+        assert_eq!(kinds(b"w00;p1.2"), (true, false, None));
+        assert_eq!(kinds(b"N"), (true, false, None));
+        assert_eq!(kinds(b"O48"), (false, false, None));
+
+        let reason = |body: &'static [u8]| {
+            let Ok(StopReply::Signal(signalled)) = StopReply::parse(body) else {
+                panic!("a signal");
+            };
+            signalled.reason
+        };
+        for body in [
+            &b"T05watch:1000;"[..],
+            b"T05rwatch:1000;",
+            b"T05awatch:1000;",
+        ] {
+            assert_eq!(reason(body).and_then(|r| r.watch_address()), Some(0x1000));
+        }
+        assert_eq!(reason(b"T05swbreak:;").unwrap().watch_address(), None);
+        assert_eq!(
+            reason(b"T05syscall_entry:1000;").unwrap().watch_address(),
+            None
+        );
     }
 }

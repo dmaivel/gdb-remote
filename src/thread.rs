@@ -8,6 +8,7 @@ use core::num::NonZeroU64;
 use crate::{Malformed, hex, split_once};
 
 /// A process or a thread, or all of them, or any one.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Id {
     /// `-1`: all.

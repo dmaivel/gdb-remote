@@ -7,16 +7,149 @@
 //! server answers each read with
 //! [`XferChunk::window`](crate::reply::XferChunk::window) over the written
 //! document.
+//!
+//! A client reads any object, these and target descriptions alike, window
+//! by window with a [`Reader`], each window as large as [`window_for`] the
+//! server's packet size allows.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use core::fmt::Write as _;
 
+use crate::Request;
+use crate::reply::{Expect, Unexpected, XferChunk};
+use crate::request::XferRead;
 use crate::thread::ThreadId;
 use crate::xml::{Element, escape, number};
 use crate::{Malformed, hex};
 
 const DECLARATION: &str = "<?xml version=\"1.0\"?>\n";
+
+/// The window a client asks a `qXfer` read for so that the reply fits in
+/// `packet_size` bytes, a server's `PacketSize`: the reply is `m` or `l`
+/// and at most that many bytes of data once escaped, as a server counts
+/// them ([`XferChunk::window`]), so `packet_size - 1`, and at least 1.
+pub fn window_for(packet_size: usize) -> u64 {
+    u64::try_from(packet_size.saturating_sub(1).max(1)).unwrap_or(u64::MAX)
+}
+
+/// A `qXfer` object read window by window: each request asks for the next
+/// window at the offset read so far, and each reply's data is appended
+/// until the server says the object ended (`l`). A server that sends more
+/// than the caller allows, or a window of nothing that says more follows,
+/// is stopped.
+#[derive(Clone, Debug)]
+pub struct Reader<'a> {
+    object: &'a str,
+    annex: &'a str,
+    window: u64,
+    total_limit: usize,
+    data: Vec<u8>,
+    done: bool,
+}
+
+impl<'a> Reader<'a> {
+    /// A read of `object`'s `annex` (`features` and `target.xml`; the
+    /// annex is empty for most objects), `window` bytes a request
+    /// ([`window_for`]), and at most `total_limit` bytes in all.
+    pub fn new(object: &'a str, annex: &'a str, window: u64, total_limit: usize) -> Self {
+        Self {
+            object,
+            annex,
+            window,
+            total_limit,
+            data: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// The request for the next window; `None` once the object ended.
+    pub fn next(&self) -> Option<Request<'a>> {
+        (!self.done).then(|| {
+            Request::XferRead(XferRead {
+                object: self.object,
+                annex: self.annex,
+                offset: u64::try_from(self.data.len()).unwrap_or(u64::MAX),
+                length: self.window,
+            })
+        })
+    }
+
+    /// Takes the reply to the request [`Self::next`] gave; whether the
+    /// object ended. A reply after the end changes nothing. An error ends
+    /// the read.
+    ///
+    /// # Errors
+    ///
+    /// [`XferError::Unexpected`] for a status: an error, `OK`, or the
+    /// empty reply (the server does not know the object or the annex);
+    /// [`XferError::Malformed`] if the window does not read;
+    /// [`XferError::TooLong`] with `total_limit` if the object is longer;
+    /// [`XferError::NoProgress`] for a window of nothing before the end.
+    pub fn feed<'r>(&mut self, reply: &'r [u8]) -> Result<bool, XferError<'r>> {
+        if self.done {
+            return Ok(true);
+        }
+        let body = Expect::Data.check(reply).map_err(XferError::Unexpected)?;
+        let before = self.data.len();
+        let more = XferChunk::parse_into(body, &mut self.data).map_err(XferError::Malformed)?;
+        if self.data.len() > self.total_limit {
+            self.data.truncate(before);
+            return Err(XferError::TooLong {
+                limit: self.total_limit,
+            });
+        }
+        if !more {
+            self.done = true;
+            return Ok(true);
+        }
+        if self.data.len() == before {
+            return Err(XferError::NoProgress);
+        }
+        Ok(false)
+    }
+
+    /// The object's bytes read: all of it once [`Self::feed`] said it
+    /// ended, and never more than `total_limit` bytes.
+    pub fn finish(self) -> Vec<u8> {
+        self.data
+    }
+}
+
+/// Why a `qXfer` read ([`Reader`]) or a thread listing
+/// ([`ThreadLister`](crate::reply::ThreadLister)) stopped.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XferError<'a> {
+    /// The reply is a status, not a part: an error, `OK`, or the empty
+    /// reply.
+    Unexpected(Unexpected<'a>),
+    /// The part does not read.
+    Malformed(Malformed),
+    /// Past the caller's limit: `limit` bytes of an object, or `limit`
+    /// parts of a thread list.
+    TooLong {
+        /// The limit.
+        limit: usize,
+    },
+    /// A window of nothing that says more follows: the read would never
+    /// end.
+    NoProgress,
+}
+
+impl fmt::Display for XferError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unexpected(unexpected) => write!(f, "{unexpected}"),
+            Self::Malformed(malformed) => write!(f, "{malformed}"),
+            Self::TooLong { limit } => write!(f, "past the limit of {limit}"),
+            Self::NoProgress => f.write_str("a window of nothing before the end"),
+        }
+    }
+}
+
+impl core::error::Error for XferError<'_> {}
 
 /// The thread list (`qXfer:threads:read`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -126,6 +259,7 @@ pub struct Library {
 
 /// Where a library is loaded: where each of its segments is, or each of
 /// its sections. A library gives one or the other, never both.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bases {
     /// `<segment address>`: its segments' addresses, in order.
@@ -378,6 +512,7 @@ pub struct Region {
 }
 
 /// What memory a region is.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryKind {
     /// `ram`: read and written as usual.
@@ -567,6 +702,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::reply::ErrorCode;
     use crate::thread::Id;
 
     fn written(write: impl Fn(&mut String)) -> String {
@@ -776,6 +912,91 @@ mod tests {
             "<threads/>",
         ] {
             assert!(Osdata::parse(xml).is_err(), "{xml}");
+        }
+    }
+
+    #[test]
+    fn a_reader_gathers_windows_until_the_end() {
+        let object = b"<target>#$}*</target>".repeat(3);
+        let mut reader = Reader::new("features", "target.xml", 5, 1024);
+        while let Some(request) = reader.next() {
+            let Request::XferRead(read) = request else {
+                panic!("{request:?}");
+            };
+            assert_eq!(
+                (read.object, read.annex, read.length),
+                ("features", "target.xml", 5)
+            );
+            let mut reply = Vec::new();
+            XferChunk::window(&object, read.offset, read.length).write(&mut reply);
+            assert_eq!(reader.feed(&reply), Ok(reply.first() == Some(&b'l')));
+        }
+        assert_eq!(reader.feed(b"E01"), Ok(true));
+        assert_eq!(reader.finish(), object);
+
+        // An empty last window ends the object.
+        let mut reader = Reader::new("threads", "", 16, 8);
+        assert_eq!(reader.feed(b"mab"), Ok(false));
+        assert_eq!(
+            reader.next(),
+            Some(Request::XferRead(XferRead {
+                object: "threads",
+                annex: "",
+                offset: 2,
+                length: 16
+            }))
+        );
+        assert_eq!(reader.feed(b"l"), Ok(true));
+        assert_eq!(reader.next(), None);
+        assert_eq!(reader.finish(), b"ab");
+    }
+
+    #[test]
+    fn a_reader_stops_a_server_that_never_ends() {
+        let mut reader = Reader::new("features", "target.xml", 16, 8);
+        assert_eq!(reader.feed(b"mabc"), Ok(false));
+        assert_eq!(reader.feed(b"m"), Err(XferError::NoProgress));
+
+        let mut reader = Reader::new("features", "target.xml", 16, 8);
+        assert_eq!(reader.feed(b"mabcd"), Ok(false));
+        assert_eq!(reader.feed(b"mefghi"), Err(XferError::TooLong { limit: 8 }));
+        assert_eq!(reader.finish(), b"abcd");
+        // The last window too.
+        assert_eq!(
+            Reader::new("features", "target.xml", 16, 8).feed(b"l123456789"),
+            Err(XferError::TooLong { limit: 8 })
+        );
+
+        for (reply, error) in [
+            (&b""[..], XferError::Unexpected(Unexpected::Unsupported)),
+            (
+                b"E01",
+                XferError::Unexpected(Unexpected::Error(ErrorCode::Number(1))),
+            ),
+            (b"OK", XferError::Unexpected(Unexpected::Ok)),
+            (b"x", XferError::Malformed(Malformed("qXfer reply"))),
+            (b"mab}", XferError::Malformed(Malformed("qXfer reply"))),
+        ] {
+            let mut reader = Reader::new("features", "target.xml", 16, 8);
+            assert_eq!(reader.feed(reply), Err(error), "{reply:?}");
+            assert_eq!(reader.finish(), b"");
+        }
+    }
+
+    #[test]
+    fn a_window_for_a_packet_size_fits_it() {
+        assert_eq!(window_for(0), 1);
+        assert_eq!(window_for(1), 1);
+        let escaped = b"}".repeat(0x4000);
+        let plain = b"a".repeat(0x4000);
+        for size in [3, 16, 17, 0x4000] {
+            let window = window_for(size);
+            let mut reply = Vec::new();
+            XferChunk::window(&escaped, 0, window).write(&mut reply);
+            assert!(reply.len() <= size, "{size}");
+            reply.clear();
+            XferChunk::window(&plain, 0, window).write(&mut reply);
+            assert_eq!(reply.len(), size);
         }
     }
 }

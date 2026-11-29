@@ -119,6 +119,7 @@ impl fmt::Display for TrailingEscape {
 impl core::error::Error for TrailingEscape {}
 
 /// What a peer sent, a frame at a time.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     /// `+`.
@@ -137,6 +138,7 @@ pub enum Frame {
 }
 
 /// A packet or a notification.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// `$`.
@@ -146,6 +148,7 @@ pub enum Kind {
 }
 
 /// Why a frame did not read.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Corruption {
     /// Its checksum is not its bytes'. The body (runs expanded) is kept,
@@ -198,10 +201,13 @@ enum State {
 /// are ignored. A `$` inside a body starts a new packet, the partial one
 /// dropped (`$` is always escaped in a body, so it means the peer started
 /// over); `%` inside a body is data, as binary data does not escape it.
-/// A body never holds more than the limit.
+/// A body never holds more than the limit it started under.
 #[derive(Clone, Debug)]
 pub struct Decoder {
+    /// The limit of the frames to come.
     limit: usize,
+    /// The limit of the frame being read.
+    reading: usize,
     state: State,
     kind: Kind,
     body: Vec<u8>,
@@ -226,12 +232,25 @@ impl Decoder {
     pub fn with_limit(limit: usize) -> Self {
         Self {
             limit,
+            reading: limit,
             state: State::Between,
             kind: Kind::Packet,
             body: Vec::new(),
             sum: 0,
             fault: None,
         }
+    }
+
+    /// The longest body kept, runs expanded, of the frames to come.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Sets the longest body kept to `limit` from the next frame on (a
+    /// server's `PacketSize` lowering it, say). A frame being read keeps
+    /// the limit it started under.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
     }
 
     /// The frames `bytes` completes, in order; a frame they leave
@@ -306,6 +325,7 @@ impl Decoder {
     fn start(&mut self, kind: Kind) {
         self.state = State::Body;
         self.kind = kind;
+        self.reading = self.limit;
         self.body.clear();
         self.sum = 0;
         self.fault = None;
@@ -326,7 +346,7 @@ impl Decoder {
             return;
         }
         let len = self.body.len().saturating_add(count);
-        if len > self.limit {
+        if len > self.reading {
             self.fault(Fault::TooLong);
             self.body = Vec::new();
             return;
@@ -495,6 +515,33 @@ mod tests {
                 .decode(b"$abcd#8a")
                 .collect::<Vec<_>>(),
             [Frame::Packet(b"abcd".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_new_limit_holds_from_the_next_frame() {
+        // Lowered while a frame is read: that frame keeps the old limit,
+        // the next one has the new.
+        let mut decoder = Decoder::with_limit(8);
+        assert_eq!(decoder.decode(b"$abc").count(), 0);
+        decoder.set_limit(2);
+        assert_eq!(decoder.limit(), 2);
+        assert_eq!(
+            decoder.decode(b"de#ef$abc#26").collect::<Vec<_>>(),
+            [
+                Frame::Packet(b"abcde".to_vec()),
+                Frame::Corrupt(Corruption::TooLong)
+            ]
+        );
+        // Raised while a frame is read: that frame keeps the old limit.
+        assert_eq!(decoder.decode(b"$ab").count(), 0);
+        decoder.set_limit(8);
+        assert_eq!(
+            decoder.decode(b"c#26$abc#26").collect::<Vec<_>>(),
+            [
+                Frame::Corrupt(Corruption::TooLong),
+                Frame::Packet(b"abc".to_vec())
+            ]
         );
     }
 
