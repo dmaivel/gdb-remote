@@ -1,6 +1,6 @@
 [package]
 name = "gdb-remote"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # The oldest Rust that builds it (let chains, `<[T]>::as_chunks`: 1.88);
 # CI's `msrv` job tests it there. Development uses rust-toolchain.toml's.
